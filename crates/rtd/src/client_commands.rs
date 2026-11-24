@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use rtd_rpc::proto::sui::rpc::v2::{self as proto};
+use rtd_rpc::proto::rtd::rpc::v2::{self as proto};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bip32::DerivationPath;

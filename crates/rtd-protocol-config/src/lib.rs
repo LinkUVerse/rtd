@@ -45,8 +45,8 @@ const TESTNET_USDC: &str =
 
 const MAINNET_USDC: &str =
     "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC";
-const MAINNET_USDSUI: &str =
-    "0x44f838219cf67b058f3b37907b655f226153c18e33dfcd0da559a844fea9b1c1::usdsui::USDSUI";
+const MAINNET_USDRTD: &str =
+    "0x44f838219cf67b058f3b37907b655f226153c18e33dfcd0da559a844fea9b1c1::usdrtd::USDRTD";
 const MAINNET_RTD_USDE: &str =
     "0x41d587e5336f1c86cad50d38a7136db99333bb9bda91cea4ba69115defeb1402::rtd_usde::RTD_USDE";
 const MAINNET_USDY: &str =
@@ -4834,7 +4834,7 @@ impl ProtocolConfig {
                     if chain == Chain::Mainnet {
                         cfg.gasless_allowed_token_types = Some(vec![
                             (MAINNET_USDC.to_string(), 10_000),
-                            (MAINNET_USDSUI.to_string(), 10_000),
+                            (MAINNET_USDRTD.to_string(), 10_000),
                             (MAINNET_RTD_USDE.to_string(), 10_000),
                             (MAINNET_USDY.to_string(), 10_000),
                             (MAINNET_FDUSD.to_string(), 10_000),

@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use prost::Message as _;
 use rtd_inverted_index::ScanDirection;
-use rtd_rpc::proto::sui::rpc::v2::LedgerPosition;
+use rtd_rpc::proto::rtd::rpc::v2::LedgerPosition;
 
 mod proto;
 

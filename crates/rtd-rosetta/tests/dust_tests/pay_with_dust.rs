@@ -14,7 +14,7 @@ use rtd_rosetta::operations::Operations;
 use rtd_rosetta::types::PreprocessMetadata;
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     BatchGetObjectsRequest, GetObjectRequest, GetTransactionRequest,
 };
 use rtd_types::effects::TransactionEffectsAPI;

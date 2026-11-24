@@ -5,9 +5,9 @@ use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use headers::Error;
 use headers::Header;
-use rtd_indexer_alt_reader::fullnode_client::X_SUI_CLIENT_PROTOCOL_VERSION;
+use rtd_indexer_alt_reader::fullnode_client::X_RTD_CLIENT_PROTOCOL_VERSION;
 
-static CLIENT_PROTOCOL_VERSION: HeaderName = HeaderName::from_static(X_SUI_CLIENT_PROTOCOL_VERSION);
+static CLIENT_PROTOCOL_VERSION: HeaderName = HeaderName::from_static(X_RTD_CLIENT_PROTOCOL_VERSION);
 
 /// The caller's decoding capabilities, forwarded for the fullnode to interpret.
 pub(crate) struct ClientProtocolVersion(pub HeaderValue);

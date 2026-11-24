@@ -573,11 +573,11 @@ async fn party_object_read() {
 async fn party_object_grpc() {
     use rtd_rpc::field::FieldMask;
     use rtd_rpc::field::FieldMaskUtil;
-    use rtd_rpc::proto::sui::rpc::v2::GetObjectRequest;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
-    use rtd_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::owner::OwnerKind;
-    use rtd_rpc::proto::sui::rpc::v2::state_service_client::StateServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::GetObjectRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ledger_service_client::LedgerServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::owner::OwnerKind;
+    use rtd_rpc::proto::rtd::rpc::v2::state_service_client::StateServiceClient;
 
     let test_cluster = TestClusterBuilder::new().build().await;
 
@@ -711,20 +711,20 @@ async fn party_object_grpc() {
 async fn party_coin_grpc() {
     use rtd_rpc::field::FieldMask;
     use rtd_rpc::field::FieldMaskUtil;
-    use rtd_rpc::proto::sui::rpc::v2::Argument;
-    use rtd_rpc::proto::sui::rpc::v2::Command;
-    use rtd_rpc::proto::sui::rpc::v2::GetObjectRequest;
-    use rtd_rpc::proto::sui::rpc::v2::Input;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
-    use rtd_rpc::proto::sui::rpc::v2::MoveCall;
-    use rtd_rpc::proto::sui::rpc::v2::ProgrammableTransaction;
-    use rtd_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
-    use rtd_rpc::proto::sui::rpc::v2::Transaction;
-    use rtd_rpc::proto::sui::rpc::v2::TransactionKind;
-    use rtd_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::owner::OwnerKind;
-    use rtd_rpc::proto::sui::rpc::v2::state_service_client::StateServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::Argument;
+    use rtd_rpc::proto::rtd::rpc::v2::Command;
+    use rtd_rpc::proto::rtd::rpc::v2::GetObjectRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::Input;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::MoveCall;
+    use rtd_rpc::proto::rtd::rpc::v2::ProgrammableTransaction;
+    use rtd_rpc::proto::rtd::rpc::v2::SimulateTransactionRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::Transaction;
+    use rtd_rpc::proto::rtd::rpc::v2::TransactionKind;
+    use rtd_rpc::proto::rtd::rpc::v2::ledger_service_client::LedgerServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::owner::OwnerKind;
+    use rtd_rpc::proto::rtd::rpc::v2::state_service_client::StateServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
     use rtd_types::Identifier;
     use rtd_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
     use rtd_types::transaction::{CallArg, ObjectArg, TransactionData};

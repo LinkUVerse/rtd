@@ -262,6 +262,12 @@ pub struct LedgerHistoryConfig {
     /// Defaults to `10` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bitmap_filter_literals: Option<usize>,
+
+    /// Bitmap index table generation the List APIs read. Must match the tables
+    /// the indexer writes; watermarks of those pipelines bound the served
+    /// checkpoint. Defaults to `v1` when not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitmap_schema: Option<rtd_kvstore::BitmapSchema>,
 }
 
 impl LedgerHistoryConfig {
@@ -304,6 +310,10 @@ impl LedgerHistoryConfig {
     pub fn max_bitmap_filter_literals(&self) -> usize {
         self.max_bitmap_filter_literals
             .unwrap_or(DEFAULT_MAX_BITMAP_FILTER_LITERALS)
+    }
+
+    pub fn bitmap_schema(&self) -> rtd_kvstore::BitmapSchema {
+        self.bitmap_schema.unwrap_or(rtd_kvstore::BitmapSchema::V1)
     }
 
     /// Reject configurations that cannot make forward progress. Each filter

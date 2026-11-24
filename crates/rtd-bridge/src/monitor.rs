@@ -21,7 +21,7 @@ use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use rtd_rpc::field::{FieldMask, FieldMaskUtil};
-use rtd_rpc::proto::sui::rpc::v2::{Checkpoint, SubscribeCheckpointsRequest};
+use rtd_rpc::proto::rtd::rpc::v2::{Checkpoint, SubscribeCheckpointsRequest};
 use rtd_types::TypeTag;
 use tokio::time::Duration;
 use tracing::{error, info, warn};

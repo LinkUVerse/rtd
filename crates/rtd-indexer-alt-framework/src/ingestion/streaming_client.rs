@@ -9,9 +9,9 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use rtd_rpc::headers::X_SUI_CHAIN_ID;
-use rtd_rpc::proto::sui::rpc::v2::SubscribeCheckpointsRequest;
-use rtd_rpc::proto::sui::rpc::v2::subscription_service_client::SubscriptionServiceClient;
+use rtd_rpc::headers::X_RTD_CHAIN_ID;
+use rtd_rpc::proto::rtd::rpc::v2::SubscribeCheckpointsRequest;
+use rtd_rpc::proto::rtd::rpc::v2::subscription_service_client::SubscriptionServiceClient;
 use rtd_types::digests::ChainIdentifier;
 use rtd_types::messages_checkpoint::CheckpointDigest;
 use tokio_stream::adapters::Peekable;
@@ -136,7 +136,7 @@ impl CheckpointStreamingClient for GrpcStreamingClient {
             .await
             .map_err(Error::RpcClientError)?;
 
-        let chain_id_value = response.metadata().get(X_SUI_CHAIN_ID).ok_or_else(|| {
+        let chain_id_value = response.metadata().get(X_RTD_CHAIN_ID).ok_or_else(|| {
             Error::StreamingError(anyhow!("Chain ID not found in response metadata"))
         })?;
         let chain_id: ChainIdentifier = chain_id_value
@@ -209,10 +209,10 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use rtd_rpc::proto::sui::rpc::v2::SubscribeCheckpointsRequest;
-    use rtd_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse;
-    use rtd_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionService;
-    use rtd_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionServiceServer;
+    use rtd_rpc::proto::rtd::rpc::v2::SubscribeCheckpointsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::SubscribeCheckpointsResponse;
+    use rtd_rpc::proto::rtd::rpc::v2::subscription_service_server::SubscriptionService;
+    use rtd_rpc::proto::rtd::rpc::v2::subscription_service_server::SubscriptionServiceServer;
     use tonic::transport::Server;
 
     use crate::metrics::tests::test_ingestion_metrics;

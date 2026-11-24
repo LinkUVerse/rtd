@@ -14,19 +14,19 @@ use serde::Deserialize;
 use serde::Serialize;
 use tracing::warn;
 
-use rtd_rpc::proto::sui::rpc::v2::Argument;
-use rtd_rpc::proto::sui::rpc::v2::BalanceChange;
-use rtd_rpc::proto::sui::rpc::v2::ExecutedTransaction;
-use rtd_rpc::proto::sui::rpc::v2::Input;
-use rtd_rpc::proto::sui::rpc::v2::MoveCall;
-use rtd_rpc::proto::sui::rpc::v2::ProgrammableTransaction;
-use rtd_rpc::proto::sui::rpc::v2::Transaction as ProtoTransaction;
-use rtd_rpc::proto::sui::rpc::v2::TransactionKind;
-use rtd_rpc::proto::sui::rpc::v2::argument::ArgumentKind;
-use rtd_rpc::proto::sui::rpc::v2::command::Command;
-use rtd_rpc::proto::sui::rpc::v2::input::InputKind;
-use rtd_rpc::proto::sui::rpc::v2::transaction_kind::Data as TransactionKindData;
-use rtd_rpc::proto::sui::rpc::v2::transaction_kind::Kind::ProgrammableTransaction as ProgrammableTransactionKind;
+use rtd_rpc::proto::rtd::rpc::v2::Argument;
+use rtd_rpc::proto::rtd::rpc::v2::BalanceChange;
+use rtd_rpc::proto::rtd::rpc::v2::ExecutedTransaction;
+use rtd_rpc::proto::rtd::rpc::v2::Input;
+use rtd_rpc::proto::rtd::rpc::v2::MoveCall;
+use rtd_rpc::proto::rtd::rpc::v2::ProgrammableTransaction;
+use rtd_rpc::proto::rtd::rpc::v2::Transaction as ProtoTransaction;
+use rtd_rpc::proto::rtd::rpc::v2::TransactionKind;
+use rtd_rpc::proto::rtd::rpc::v2::argument::ArgumentKind;
+use rtd_rpc::proto::rtd::rpc::v2::command::Command;
+use rtd_rpc::proto::rtd::rpc::v2::input::InputKind;
+use rtd_rpc::proto::rtd::rpc::v2::transaction_kind::Data as TransactionKindData;
+use rtd_rpc::proto::rtd::rpc::v2::transaction_kind::Kind::ProgrammableTransaction as ProgrammableTransactionKind;
 use rtd_types::base_types::{ObjectID, SequenceNumber, RtdAddress};
 use rtd_types::gas_coin::GasCoin;
 use rtd_types::governance::{ADD_STAKE_FUN_NAME, WITHDRAW_STAKE_FUN_NAME};
@@ -334,7 +334,7 @@ impl Operations {
             .metadata
             .ok_or_else(|| Error::MissingInput("Stake metadata".to_string()))?;
 
-        // Total issued SUi is less than u64, safe to cast.
+        // Total issued RTD is less than u64, safe to cast.
         let amount = if let Some(amount) = op.amount {
             if amount.value.is_positive() {
                 return Err(Error::MalformedOperationError(
@@ -946,7 +946,7 @@ impl Operations {
     fn parse_consolidate(
         sender: RtdAddress,
         inputs: &[Input],
-        commands: &[rtd_rpc::proto::sui::rpc::v2::Command],
+        commands: &[rtd_rpc::proto::rtd::rpc::v2::Command],
         status: Option<OperationStatus>,
     ) -> Option<Vec<Operation>> {
         use std::collections::BTreeSet;
@@ -1099,7 +1099,7 @@ impl Operations {
     fn parse_merge_and_redeem(
         sender: RtdAddress,
         inputs: &[Input],
-        commands: &[rtd_rpc::proto::sui::rpc::v2::Command],
+        commands: &[rtd_rpc::proto::rtd::rpc::v2::Command],
         status: Option<OperationStatus>,
     ) -> Option<Vec<Operation>> {
         use std::collections::BTreeSet;
@@ -2367,7 +2367,7 @@ mod tests {
     use super::*;
     use crate::types::ConstructionMetadata;
     use crate::types::internal_operation::{consolidate_to_fungible_pt, merge_and_redeem_fss_pt};
-    use rtd_rpc::proto::sui::rpc::v2::Transaction;
+    use rtd_rpc::proto::rtd::rpc::v2::Transaction;
     use rtd_types::Identifier;
     use rtd_types::base_types::{ObjectDigest, ObjectID, ObjectRef, SequenceNumber, RtdAddress};
     use rtd_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
@@ -2583,7 +2583,7 @@ mod tests {
     /// `PaymentCurrency::NonRtd(c)` must label every payment leg as PayCoin
     /// carrying exactly `c`, and never PayRtd.
     #[test]
-    fn test_parse_nonsui_emits_pay_coin() -> Result<(), anyhow::Error> {
+    fn test_parse_nonrtd_emits_pay_coin() -> Result<(), anyhow::Error> {
         use crate::types::CurrencyMetadata;
 
         let usdc = Currency {
@@ -2739,8 +2739,8 @@ mod tests {
     async fn test_try_from_executed_transaction_deleted_gas_coin() -> Result<(), anyhow::Error> {
         use std::num::NonZeroUsize;
         use rtd_rpc::client::Client;
-        use rtd_rpc::proto::sui::rpc::v2::changed_object::OutputObjectState;
-        use rtd_rpc::proto::sui::rpc::v2::{
+        use rtd_rpc::proto::rtd::rpc::v2::changed_object::OutputObjectState;
+        use rtd_rpc::proto::rtd::rpc::v2::{
             ChangedObject, ExecutedTransaction, ExecutionStatus, GasCostSummary, TransactionEffects,
         };
 
@@ -2818,8 +2818,8 @@ mod tests {
     -> Result<(), anyhow::Error> {
         use std::num::NonZeroUsize;
         use rtd_rpc::client::Client;
-        use rtd_rpc::proto::sui::rpc::v2::owner::OwnerKind;
-        use rtd_rpc::proto::sui::rpc::v2::{
+        use rtd_rpc::proto::rtd::rpc::v2::owner::OwnerKind;
+        use rtd_rpc::proto::rtd::rpc::v2::{
             ChangedObject, Event, ExecutedTransaction, ExecutionStatus, GasCostSummary, Owner,
             TransactionEffects, TransactionEvents,
         };

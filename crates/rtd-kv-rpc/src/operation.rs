@@ -12,8 +12,8 @@ use rtd_inverted_index::SkipPolicy;
 use rtd_kvstore::BitmapIndexSpec;
 use rtd_kvstore::tables::event_bitmap_index;
 use rtd_kvstore::tables::transaction_bitmap_index;
-use rtd_rpc::proto::sui::rpc::v2::EventFilter;
-use rtd_rpc::proto::sui::rpc::v2::TransactionFilter;
+use rtd_rpc::proto::rtd::rpc::v2::EventFilter;
+use rtd_rpc::proto::rtd::rpc::v2::TransactionFilter;
 use rtd_rpc_api::RpcError;
 use tokio::time::Instant;
 
@@ -99,10 +99,22 @@ impl QueryContext {
     /// exhaustion.
     pub(crate) fn scan_budget(&self, spec: BitmapIndexSpec) -> u64 {
         match spec.table_name {
-            transaction_bitmap_index::NAME => self.ledger_history.bitmap_bucket_budget_tx(),
-            event_bitmap_index::NAME => self.ledger_history.bitmap_bucket_budget_event(),
+            transaction_bitmap_index::NAME | transaction_bitmap_index::NAME_V2 => {
+                self.ledger_history.bitmap_bucket_budget_tx()
+            }
+            event_bitmap_index::NAME | event_bitmap_index::NAME_V2 => {
+                self.ledger_history.bitmap_bucket_budget_event()
+            }
             other => panic!("unknown bitmap index table {other}; add a budget for it"),
         }
+    }
+    /// The transaction bitmap index table the List APIs read.
+    pub(crate) fn tx_bitmap_spec(&self) -> BitmapIndexSpec {
+        BitmapIndexSpec::tx(self.ledger_history.bitmap_schema())
+    }
+    /// The event bitmap index table the List APIs read.
+    pub(crate) fn event_bitmap_spec(&self) -> BitmapIndexSpec {
+        BitmapIndexSpec::event(self.ledger_history.bitmap_schema())
     }
     pub(crate) fn bitmap_skip_policy(&self) -> SkipPolicy {
         self.ledger_history.bitmap_skip_policy()
@@ -334,7 +346,7 @@ mod admission_tests {
         use bytes::Bytes;
         use prometheus::Registry;
         use rtd_kvstore::{tables::watermarks, testing::MockBigtableServer};
-        use rtd_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
+        use rtd_rpc::proto::rtd::rpc::v2::ledger_service_server::LedgerService;
         let mock = MockBigtableServer::new();
         let (address, handle) = mock.start().await.unwrap();
         let client = rtd_kvstore::BigTableClient::new_local(address.to_string(), "test".into())
@@ -370,7 +382,7 @@ mod admission_tests {
                 .map(|(key, value)| (key, Bytes::copy_from_slice(&value.to_be_bytes()))),
         )
         .await;
-        let mut stale = rtd_rpc::proto::sui::rpc::v2::GetServiceInfoResponse::default();
+        let mut stale = rtd_rpc::proto::rtd::rpc::v2::GetServiceInfoResponse::default();
         stale.checkpoint_height = Some(999);
         *server.cache.write().await = Some((
             Instant::now() - tokio::time::Duration::from_secs(2),
@@ -405,7 +417,7 @@ mod admission_tests {
         use bytes::Bytes;
         use prometheus::Registry;
         use rtd_kvstore::{tables::watermarks, testing::MockBigtableServer};
-        use rtd_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
+        use rtd_rpc::proto::rtd::rpc::v2::ledger_service_server::LedgerService;
 
         let mock = MockBigtableServer::new();
         for pipeline in crate::DEFAULT_SERVICE_INFO_WATERMARK_PIPELINES {

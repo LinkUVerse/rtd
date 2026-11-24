@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::error::Error;
 use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
 use rtd_rpc::Client;
-use rtd_rpc::proto::sui::rpc::v2::{Bcs, UserSignature, VerifySignatureRequest};
+use rtd_rpc::proto::rtd::rpc::v2::{Bcs, UserSignature, VerifySignatureRequest};
 use rtd_types::{
     base_types::RtdAddress,
     signature::{AuthenticatorTrait, GenericSignature, VerifyParams},

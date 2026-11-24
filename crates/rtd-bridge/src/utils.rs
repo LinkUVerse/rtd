@@ -403,7 +403,7 @@ pub async fn publish_and_register_coins_return_add_coins_on_rtd_action(
         let mut uc = None;
         let mut metadata = None;
         for o in &response.changed_objects {
-            use rtd_rpc::proto::sui::rpc::v2::changed_object::IdOperation;
+            use rtd_rpc::proto::rtd::rpc::v2::changed_object::IdOperation;
             if matches!(o.id_operation(), IdOperation::Created) {
                 let Ok(object_type) = o.object_type().parse::<StructTag>() else {
                     continue;

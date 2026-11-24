@@ -126,7 +126,7 @@ mod tests {
     use move_binary_format::file_format_common::VERSION_MAX;
     use move_core_types::account_address::AccountAddress;
     use rtd_package_resolver::PackageStore;
-    use rtd_rpc::proto::sui::rpc::v2 as proto;
+    use rtd_rpc::proto::rtd::rpc::v2 as proto;
     use rtd_types::base_types::ObjectID;
     use rtd_types::base_types::SequenceNumber;
     use rtd_types::digests::CheckpointContentsDigest;

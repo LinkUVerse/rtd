@@ -332,7 +332,7 @@ impl Checkpoint {
     // Returns the required FieldMask to fetch all necessary fields for populating `Checkpoint`
     pub fn proto_field_mask() -> rtd_rpc::field::FieldMask {
         use rtd_rpc::field::FieldMaskUtil;
-        use rtd_rpc::proto::sui::rpc::v2::Checkpoint;
+        use rtd_rpc::proto::rtd::rpc::v2::Checkpoint;
 
         rtd_rpc::field::FieldMask::from_paths([
             Checkpoint::path_builder().sequence_number(),

@@ -7,8 +7,8 @@ use rtd_macros::sim_test;
 use rtd_move_build::BuildConfig;
 use rtd_rpc::Client;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::changed_object::{IdOperation, OutputObjectState};
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::changed_object::{IdOperation, OutputObjectState};
+use rtd_rpc::proto::rtd::rpc::v2::{
     GetCoinInfoRequest, GetCoinInfoResponse, ListOwnedObjectsRequest,
 };
 use rtd_sdk_types::TypeTag;

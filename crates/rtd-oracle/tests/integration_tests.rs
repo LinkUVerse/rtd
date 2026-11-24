@@ -267,7 +267,7 @@ async fn test_consume_oracle_data() {
             .unwrap();
 
         let ticker = builder
-            .input(CallArg::Pure(bcs::to_bytes("SUIUSD".as_bytes()).unwrap()))
+            .input(CallArg::Pure(bcs::to_bytes("RTDUSD".as_bytes()).unwrap()))
             .unwrap();
         let identifier = builder
             .input(CallArg::Pure(
@@ -317,7 +317,7 @@ async fn test_consume_oracle_data() {
         }))
         .unwrap();
     let ticker = builder
-        .input(CallArg::Pure(bcs::to_bytes("SUIUSD".as_bytes()).unwrap()))
+        .input(CallArg::Pure(bcs::to_bytes("RTDUSD".as_bytes()).unwrap()))
         .unwrap();
     let data = builder.programmable_move_call(
         package,

@@ -29,7 +29,7 @@ use fastcrypto::traits::ToFromBytes;
 use rtd_rpc::field::FieldMaskTree;
 use rtd_rpc::merge::Merge;
 use rtd_rpc::proto::TryFromProtoError;
-use rtd_rpc::proto::sui::rpc::v2::*;
+use rtd_rpc::proto::rtd::rpc::v2::*;
 
 //
 // CheckpointSummary
@@ -57,7 +57,7 @@ impl Merge<&crate::full_checkpoint_content::Checkpoint> for Checkpoint {
             let set = source
                 .object_set
                 .iter()
-                .map(|o| rtd_rpc::proto::sui::rpc::v2::Object::merge_from(o, &submask))
+                .map(|o| rtd_rpc::proto::rtd::rpc::v2::Object::merge_from(o, &submask))
                 .collect();
             self.objects = Some(ObjectSet::default().with_objects(set));
         }
@@ -920,12 +920,12 @@ impl From<crate::rtd_system_state::rtd_system_state_inner_v1::StakingPoolV1> for
         message.id = Some(id.to_canonical_string(true));
         message.activation_epoch = activation_epoch;
         message.deactivation_epoch = deactivation_epoch;
-        message.sui_balance = Some(rtd_balance);
+        message.rtd_balance = Some(rtd_balance);
         message.rewards_pool = Some(rewards_pool.value());
         message.pool_token_balance = Some(pool_token_balance);
         message.exchange_rates = Some(exchange_rates.into());
         message.pending_stake = Some(pending_stake);
-        message.pending_total_sui_withdraw = Some(pending_total_rtd_withdraw);
+        message.pending_total_rtd_withdraw = Some(pending_total_rtd_withdraw);
         message.pending_pool_token_withdraw = Some(pending_pool_token_withdraw);
         message.extra_fields = Some(extra_fields.into());
         message
@@ -1160,11 +1160,11 @@ impl TryFrom<&Validator>
                 .map_err(|e| TryFromProtoError::invalid("staking_pool_id", e))?,
             staking_pool_activation_epoch: v.staking_pool().activation_epoch_opt(),
             staking_pool_deactivation_epoch: v.staking_pool().deactivation_epoch_opt(),
-            staking_pool_rtd_balance: v.staking_pool().sui_balance(),
+            staking_pool_rtd_balance: v.staking_pool().rtd_balance(),
             rewards_pool: v.staking_pool().rewards_pool(),
             pool_token_balance: v.staking_pool().pool_token_balance(),
             pending_stake: v.staking_pool().pending_stake(),
-            pending_total_rtd_withdraw: v.staking_pool().pending_total_sui_withdraw(),
+            pending_total_rtd_withdraw: v.staking_pool().pending_total_rtd_withdraw(),
             pending_pool_token_withdraw: v.staking_pool().pending_pool_token_withdraw(),
             exchange_rates_id: v
                 .staking_pool()
@@ -1268,7 +1268,7 @@ impl From<crate::execution_status::ExecutionErrorKind> for ExecutionError {
             E::InsufficientCoinBalance => ExecutionErrorKind::InsufficientCoinBalance,
             E::CoinBalanceOverflow => ExecutionErrorKind::CoinBalanceOverflow,
             E::PublishErrorNonZeroAddress => ExecutionErrorKind::PublishErrorNonZeroAddress,
-            E::RtdMoveVerificationError => ExecutionErrorKind::SuiMoveVerificationError,
+            E::RtdMoveVerificationError => ExecutionErrorKind::RtdMoveVerificationError,
             E::MovePrimitiveRuntimeError(location) => {
                 message.error_details = location.0.map(|l| {
                     let mut abort = MoveAbort::default();
@@ -1352,7 +1352,7 @@ impl From<crate::execution_status::ExecutionErrorKind> for ExecutionError {
                 ExecutionErrorKind::WrittenObjectsTooLarge
             }
             E::CertificateDenied => ExecutionErrorKind::CertificateDenied,
-            E::RtdMoveVerificationTimedout => ExecutionErrorKind::SuiMoveVerificationTimedout,
+            E::RtdMoveVerificationTimedout => ExecutionErrorKind::RtdMoveVerificationTimedout,
             E::SharedObjectOperationNotAllowed => {
                 ExecutionErrorKind::ConsensusObjectOperationNotAllowed
             }
@@ -3729,7 +3729,7 @@ mod tests {
     fn transaction_effects_v1_proto_includes_lamport_version() {
         let effects = crate::effects::TransactionEffectsV1::default();
         let lamport_version = effects.lamport_version().value();
-        let proto: rtd_rpc::proto::sui::rpc::v2::TransactionEffects =
+        let proto: rtd_rpc::proto::rtd::rpc::v2::TransactionEffects =
             crate::effects::TransactionEffects::V1(effects).into();
 
         assert_eq!(proto.lamport_version, Some(lamport_version));

@@ -64,7 +64,8 @@ async fn main() -> Result<()> {
             ).await;
             match result {
                 Ok(value) => println!("{value}"),
-                Err(_) => {
+                Err(error) => {
+                    eprintln!("ALT_POSTGRES_IDENTITY_ERROR: {error:#}");
                     eprintln!("{{\"error\":\"ALT_POSTGRES_IDENTITY_REJECTED\",\"remoteEffectsMayHaveOccurred\":{}}}", action == "apply");
                     std::process::exit(2);
                 }

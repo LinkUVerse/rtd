@@ -14,9 +14,9 @@ use serde_json::Value;
 use strum_macros::EnumIter;
 use strum_macros::EnumString;
 
-use rtd_rpc::proto::sui::rpc::v2::ExecutionStatus;
-use rtd_rpc::proto::sui::rpc::v2::TransactionKind;
-use rtd_rpc::proto::sui::rpc::v2::transaction_kind::Kind;
+use rtd_rpc::proto::rtd::rpc::v2::ExecutionStatus;
+use rtd_rpc::proto::rtd::rpc::v2::TransactionKind;
+use rtd_rpc::proto::rtd::rpc::v2::transaction_kind::Kind;
 use rtd_sdk_types::Address;
 use rtd_types::base_types::{ObjectID, ObjectRef, SequenceNumber, RtdAddress, TransactionDigest};
 use rtd_types::crypto::PublicKey as RtdPublicKey;

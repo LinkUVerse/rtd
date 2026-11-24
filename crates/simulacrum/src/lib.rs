@@ -24,7 +24,7 @@ use rtd_framework_snapshot::load_bytecode_snapshot;
 use rtd_protocol_config::{ProtocolConfig, ProtocolVersion};
 use rtd_rpc::field::{FieldMask, FieldMaskUtil};
 use rtd_rpc::merge::Merge;
-use rtd_rpc::proto::sui::rpc;
+use rtd_rpc::proto::rtd::rpc;
 use rtd_swarm_config::genesis_config::AccountConfig;
 use rtd_swarm_config::network_config::NetworkConfig;
 use rtd_swarm_config::network_config_builder::ConfigBuilder;

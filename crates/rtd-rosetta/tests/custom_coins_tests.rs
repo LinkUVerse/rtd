@@ -12,7 +12,7 @@ use prost_types::FieldMask;
 use serde_json::json;
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::GetTransactionRequest;
+use rtd_rpc::proto::rtd::rpc::v2::GetTransactionRequest;
 
 use rtd_rosetta::operations::Operations;
 mod test_utils;

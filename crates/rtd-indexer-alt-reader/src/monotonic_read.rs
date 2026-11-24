@@ -6,7 +6,7 @@
 //! Replicas behind a load balancer each index the ledger at their own pace, so consecutive
 //! requests can be answered from views at different checkpoints. A caller that has already
 //! observed a checkpoint raises a [`CheckpointFloor`], and the ledger readers built with it stamp
-//! it on every request as [`X_SUI_MIN_CHECKPOINT`]. A replica that has not reached the floor holds
+//! it on every request as [`X_RTD_MIN_CHECKPOINT`]. A replica that has not reached the floor holds
 //! the request briefly and then answers `Unavailable`; the readers resend it so a load balancer
 //! that spreads requests across replicas can route the next attempt to one that has.
 
@@ -28,7 +28,7 @@ use tower::ServiceExt;
 
 /// Header carrying the lowest checkpoint a replica must be able to serve before it answers the
 /// request, as decimal ASCII. The server side is `rtd_kv_rpc::admission`.
-pub const X_SUI_MIN_CHECKPOINT: &str = "x-rtd-min-checkpoint";
+pub const X_RTD_MIN_CHECKPOINT: &str = "x-rtd-min-checkpoint";
 
 /// Total attempts for a request that keeps being answered `Unavailable`.
 const MAX_UNAVAILABLE_ATTEMPTS: usize = 3;
@@ -40,7 +40,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 #[derive(Clone, Default, Debug)]
 pub struct CheckpointFloor(Arc<AtomicU64>);
 
-/// Stamps [`X_SUI_MIN_CHECKPOINT`] from a [`CheckpointFloor`] on every request, and resends a
+/// Stamps [`X_RTD_MIN_CHECKPOINT`] from a [`CheckpointFloor`] on every request, and resends a
 /// request that a replica answers `Unavailable`, re-reading the floor for each attempt.
 ///
 /// Request bodies are buffered so they can be resent. Every `rtd.rpc` RPC sends a single request
@@ -120,7 +120,7 @@ where
                     http::Request::from_parts(parts.clone(), Body::new(Full::new(body.clone())));
                 request
                     .headers_mut()
-                    .insert(X_SUI_MIN_CHECKPOINT, HeaderValue::from(floor.get()));
+                    .insert(X_RTD_MIN_CHECKPOINT, HeaderValue::from(floor.get()));
 
                 let response = {
                     let mut inner = inner.lock().await;
@@ -170,7 +170,7 @@ mod tests {
         let floor_raised_by_server = floor.clone();
         let statuses = Arc::new(SyncMutex::new(statuses.into_iter()));
         let server = service_fn(move |request: http::Request<Body>| {
-            let header = request.headers()[X_SUI_MIN_CHECKPOINT].to_str().unwrap();
+            let header = request.headers()[X_RTD_MIN_CHECKPOINT].to_str().unwrap();
             stamped.lock().unwrap().push(header.to_owned());
             floor_raised_by_server.raise(floor_raised_by_server.get() + 1);
 

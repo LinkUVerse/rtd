@@ -22,7 +22,7 @@ use rtd_rosetta::types::{
 };
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{GetBalanceRequest, GetEpochRequest, GetTransactionRequest};
+use rtd_rpc::proto::rtd::rpc::v2::{GetBalanceRequest, GetEpochRequest, GetTransactionRequest};
 use rtd_sdk_types::{Address, TypeTag as SdkTypeTag};
 use rtd_swarm_config::genesis_config::{AccountConfig, ValidatorGenesisConfigBuilder};
 use rtd_types::base_types::RtdAddress;
@@ -166,7 +166,7 @@ async fn get_address_balance(client: &mut GrpcClient, address: RtdAddress, coin_
 /// summary because, for gasless txs, the summary's `computation_cost`/`storage_rebate` carry the
 /// storage rebate absorbed from destroyed input coins (see `gas_charger.rs`) — a subsidized amount,
 /// not a charge — so they can be non-zero even though the sender pays nothing.
-fn assert_onchain_gasless(tx: &rtd_rpc::proto::sui::rpc::v2::ExecutedTransaction) {
+fn assert_onchain_gasless(tx: &rtd_rpc::proto::rtd::rpc::v2::ExecutedTransaction) {
     let gas_payment = tx.transaction().gas_payment();
     assert_eq!(
         gas_payment.price,
@@ -2688,7 +2688,7 @@ async fn test_pay_coin_gasless_change_below_min_falls_back() {
 async fn test_address_balance_gas_payment_parsing() {
     use std::collections::BTreeMap;
     use std::str::FromStr;
-    use rtd_rpc::proto::sui::rpc::v2::{
+    use rtd_rpc::proto::rtd::rpc::v2::{
         BalanceChange, Bcs, ExecutedTransaction, GetTransactionResponse, Transaction,
         TransactionEffects,
     };

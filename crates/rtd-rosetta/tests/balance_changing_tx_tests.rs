@@ -21,7 +21,7 @@ use rtd_rosetta::operations::Operations;
 use rtd_rosetta::types::{OperationStatus, OperationType};
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     ExecutedTransaction, GetBalanceRequest, GetEpochRequest, GetTransactionRequest,
 };
 use rtd_types::RTD_SYSTEM_PACKAGE_ID;

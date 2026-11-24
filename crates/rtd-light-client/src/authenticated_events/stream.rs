@@ -12,7 +12,7 @@ use rtd_rpc::client::{
     ListConfig,
 };
 use rtd_rpc::field::{FieldMask, FieldMaskUtil};
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     AffectedObjectFilter, EventFilter, EventLiteral, EventStreamHeadFilter, EventTerm,
     ListTransactionsRequest, QueryOptions, TransactionFilter, TransactionLiteral, TransactionTerm,
 };

@@ -5,7 +5,7 @@ use rtd_protocol_config::ProtocolVersion;
 use tonic::metadata::MetadataMap;
 
 /// Request header carrying the highest protocol version whose types the client can decode.
-pub const X_SUI_CLIENT_PROTOCOL_VERSION: &str = "x-rtd-client-protocol-version";
+pub const X_RTD_CLIENT_PROTOCOL_VERSION: &str = "x-rtd-client-protocol-version";
 
 /// The highest protocol version the client that sent a request understands, if it said.
 ///
@@ -13,7 +13,7 @@ pub const X_SUI_CLIENT_PROTOCOL_VERSION: &str = "x-rtd-client-protocol-version";
 /// access control. `None` for clients that predate the header or send a malformed value.
 pub fn client_protocol_version(metadata: &MetadataMap) -> Option<ProtocolVersion> {
     metadata
-        .get(X_SUI_CLIENT_PROTOCOL_VERSION)?
+        .get(X_RTD_CLIENT_PROTOCOL_VERSION)?
         .to_str()
         .ok()?
         .parse()
@@ -43,7 +43,7 @@ mod tests {
     fn parse(value: Option<&'static str>) -> Option<ProtocolVersion> {
         let mut metadata = MetadataMap::new();
         if let Some(value) = value {
-            metadata.insert(X_SUI_CLIENT_PROTOCOL_VERSION, value.parse().unwrap());
+            metadata.insert(X_RTD_CLIENT_PROTOCOL_VERSION, value.parse().unwrap());
         }
         client_protocol_version(&metadata)
     }
@@ -63,7 +63,7 @@ mod tests {
         let version = |value: Option<String>| {
             let mut metadata = MetadataMap::new();
             if let Some(value) = value {
-                metadata.insert(X_SUI_CLIENT_PROTOCOL_VERSION, value.parse().unwrap());
+                metadata.insert(X_RTD_CLIENT_PROTOCOL_VERSION, value.parse().unwrap());
             }
             client_protocol_version_for_metrics(&metadata)
         };

@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     Checkpoint, GetCheckpointRequest, GetServiceInfoRequest, get_checkpoint_request,
 };
 use rtd_types::base_types::TransactionDigest;
@@ -334,9 +334,9 @@ mod checkpoint_race_tests {
     use std::marker::PhantomData;
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use rtd_rpc::proto::sui::rpc::v2::ledger_service_server::{LedgerService, LedgerServiceServer};
-    use rtd_rpc::proto::sui::rpc::v2::state_service_server::{StateService, StateServiceServer};
-    use rtd_rpc::proto::sui::rpc::v2::{
+    use rtd_rpc::proto::rtd::rpc::v2::ledger_service_server::{LedgerService, LedgerServiceServer};
+    use rtd_rpc::proto::rtd::rpc::v2::state_service_server::{StateService, StateServiceServer};
+    use rtd_rpc::proto::rtd::rpc::v2::{
         Balance, CheckpointSummary, GetBalanceRequest, GetBalanceResponse, GetCheckpointResponse,
         get_checkpoint_request,
     };

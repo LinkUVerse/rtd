@@ -404,7 +404,7 @@ fn watermark_snapshot_path(pipeline: &str) -> ObjectPath {
     ObjectPath::from(format!("_metadata/watermarks/{pipeline}.json"))
 }
 
-/// Standard Sui checkpoint reader path (singular `watermark`). The internal
+/// Standard Rtd checkpoint reader path (singular `watermark`). The internal
 /// append-only state remains under `_metadata/watermarks/` for compatibility.
 fn standard_watermark_path(pipeline: &str) -> ObjectPath {
     ObjectPath::from(format!("_metadata/watermark/{pipeline}.json"))

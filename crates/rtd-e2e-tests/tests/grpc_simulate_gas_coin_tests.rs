@@ -472,8 +472,8 @@ async fn test_no_ab_has_coins() {
 
 #[sim_test]
 async fn test_no_allowed_proposers_without_client_protocol_version() {
-    use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::{Bcs, SimulateTransactionRequest, Transaction};
+    use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::{Bcs, SimulateTransactionRequest, Transaction};
     use rtd_types::transaction::TransactionExpiration;
 
     let test_env = TestEnvBuilder::new().build().await;
@@ -846,8 +846,8 @@ async fn test_ab_only_budget_exceeds_half_balance() {
 /// Convert an internal ObjectRef to a proto ObjectReference with all fields set.
 fn object_ref_to_proto(
     obj_ref: &rtd_types::base_types::ObjectRef,
-) -> rtd_rpc::proto::sui::rpc::v2::ObjectReference {
-    let mut message = rtd_rpc::proto::sui::rpc::v2::ObjectReference::default();
+) -> rtd_rpc::proto::rtd::rpc::v2::ObjectReference {
+    let mut message = rtd_rpc::proto::rtd::rpc::v2::ObjectReference::default();
     message.object_id = Some(obj_ref.0.to_hex_uncompressed());
     message.version = Some(obj_ref.1.value());
     message.digest = Some(obj_ref.2.to_string());
@@ -862,8 +862,8 @@ fn object_ref_to_proto(
 
 #[sim_test]
 async fn test_resolve_handles_coin_reservation_in_gas_payment() {
-    use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::{
+    use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::{
         Argument, Command, GasPayment, Input, MoveCall, ObjectReference, ProgrammableTransaction,
         SimulateTransactionRequest, Transaction, TransactionKind,
     };
@@ -962,9 +962,9 @@ async fn test_resolve_handles_coin_reservation_in_gas_payment() {
 
 #[sim_test]
 async fn test_resolve_handles_coin_reservation_in_ptb_input() {
-    use rtd_rpc::proto::sui::rpc::v2::input::InputKind;
-    use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::{
+    use rtd_rpc::proto::rtd::rpc::v2::input::InputKind;
+    use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::{
         Argument, Command, Input, MoveCall, ProgrammableTransaction, SimulateTransactionRequest,
         Transaction, TransactionKind,
     };
@@ -1055,8 +1055,8 @@ async fn test_resolve_handles_coin_reservation_in_ptb_input() {
 async fn test_estimated_budget_excludes_mock_gas_coin_storage_for_address_balance() {
     use shared_crypto::intent::Intent;
     use rtd_keys::keystore::AccountKeystore;
-    use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::{
+    use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::{
         Argument, Command, GasPayment, Input, ProgrammableTransaction, SimulateTransactionRequest,
         Transaction, TransactionKind, TransferObjects,
     };
@@ -1245,8 +1245,8 @@ async fn assert_simulation_matches_execution(test_env: &TestEnv, tx: &Transactio
 #[sim_test]
 async fn test_simulate_address_balance_gas_without_gas_selection() {
     use rand::rngs::OsRng;
-    use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-    use rtd_rpc::proto::sui::rpc::v2::{
+    use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+    use rtd_rpc::proto::rtd::rpc::v2::{
         Argument, Command, GasPayment, Input, ProgrammableTransaction, SimulateTransactionRequest,
         Transaction, TransactionKind, TransferObjects,
     };

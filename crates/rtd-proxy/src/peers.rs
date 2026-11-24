@@ -20,7 +20,7 @@ use std::{
 };
 use rtd_rpc::Client as RtdRpcClient;
 use rtd_rpc::field::{FieldMask, FieldMaskUtil};
-use rtd_rpc::proto::sui::rpc::v2::{Epoch, GetEpochRequest, GetObjectRequest, Object};
+use rtd_rpc::proto::rtd::rpc::v2::{Epoch, GetEpochRequest, GetObjectRequest, Object};
 use rtd_sdk_types::{Address, TypeTag};
 use rtd_tls::Allower;
 use rtd_types::RTD_BRIDGE_OBJECT_ID;

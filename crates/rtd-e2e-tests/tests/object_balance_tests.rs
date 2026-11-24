@@ -192,7 +192,7 @@ async fn simulate_object_funds_and_check_root(
     tx: &rtd_types::transaction::TransactionData,
 ) -> TransactionEffects {
     use rtd_rpc::field::FieldMaskUtil;
-    use rtd_rpc::proto::sui::rpc::v2 as proto;
+    use rtd_rpc::proto::rtd::rpc::v2 as proto;
 
     let mut request = proto::SimulateTransactionRequest::default()
         .with_transaction(

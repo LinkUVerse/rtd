@@ -31,7 +31,7 @@
 use fastcrypto::encoding::Hex;
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use rtd_rpc::proto::sui::rpc::v2::Transaction as ProtoTransaction;
+use rtd_rpc::proto::rtd::rpc::v2::Transaction as ProtoTransaction;
 use rtd_types::base_types::RtdAddress;
 use rtd_types::crypto::ToFromBytes;
 use rtd_types::signature::GenericSignature;
@@ -573,7 +573,7 @@ mod tests {
     /// decode time closes that bypass.
     #[test]
     fn test_decode_inner_proto_rejects_populated_bcs() {
-        use rtd_rpc::proto::sui::rpc::v2::Bcs;
+        use rtd_rpc::proto::rtd::rpc::v2::Bcs;
         // Build a valid proto, then re-attach a `bcs` field. The structured
         // fields stay valid; only the `bcs` presence is the violation.
         let data = sample_pay_rtd_data();

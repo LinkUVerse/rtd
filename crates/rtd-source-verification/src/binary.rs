@@ -184,26 +184,26 @@ fn download_and_install(
 /// Download the `rtd` release tarball for `version` and stream it, extracting only the `rtd` binary
 /// to `dest`.
 fn stream_rtd_binary(version: &str, platform: &str, dest: &Path) -> anyhow::Result<()> {
-    if let Some(tarball) = suiup_cached_tarball(version, platform) {
-        debug!("reusing suiup's cached release at {}", tarball.display());
-        let reader = fs::File::open(&tarball).context("opening suiup's cached release")?;
+    if let Some(tarball) = rtdup_cached_tarball(version, platform) {
+        debug!("reusing rtdup's cached release at {}", tarball.display());
+        let reader = fs::File::open(&tarball).context("opening rtdup's cached release")?;
         return extract_rtd_from_stream(reader, version, platform, dest);
     }
     let reader = download_reader(version, platform)?;
     extract_rtd_from_stream(reader, version, platform, dest)
 }
 
-/// The path to a `rtd` release tarball already cached by `suiup`, if one exists. `suiup` keeps
-/// release archives under `<cache-dir>/suiup/releases/rtd-<net>-v<version>-<platform>.tgz`; reusing
+/// The path to a `rtd` release tarball already cached by `rtdup`, if one exists. `rtdup` keeps
+/// release archives under `<cache-dir>/rtdup/releases/rtd-<net>-v<version>-<platform>.tgz`; reusing
 /// one avoids re-downloading a release the user already has.
-fn suiup_cached_tarball(version: &str, platform: &str) -> Option<PathBuf> {
-    let releases = dirs::cache_dir()?.join("suiup").join("releases");
-    suiup_tarball_in(&releases, version, platform)
+fn rtdup_cached_tarball(version: &str, platform: &str) -> Option<PathBuf> {
+    let releases = dirs::cache_dir()?.join("rtdup").join("releases");
+    rtdup_tarball_in(&releases, version, platform)
 }
 
-/// The path to a matching `suiup` release tarball under `releases` (checking the mainnet and testnet
+/// The path to a matching `rtdup` release tarball under `releases` (checking the mainnet and testnet
 /// naming), or `None` if neither is present.
-fn suiup_tarball_in(releases: &Path, version: &str, platform: &str) -> Option<PathBuf> {
+fn rtdup_tarball_in(releases: &Path, version: &str, platform: &str) -> Option<PathBuf> {
     ["mainnet", "testnet"]
         .into_iter()
         .map(|net| releases.join(format!("rtd-{net}-v{version}-{platform}.tgz")))
@@ -455,24 +455,24 @@ mod tests {
         assert!(cache.path().join(".tmp-9.9.9-1").exists());
     }
 
-    /// `suiup_tarball_in` matches a cached release under either the mainnet or testnet naming.
+    /// `rtdup_tarball_in` matches a cached release under either the mainnet or testnet naming.
     #[test]
-    fn finds_suiup_cached_tarball() {
+    fn finds_rtdup_cached_tarball() {
         let releases = tempfile::tempdir().unwrap();
-        assert!(suiup_tarball_in(releases.path(), "1.0.0", "macos-arm64").is_none());
+        assert!(rtdup_tarball_in(releases.path(), "1.0.0", "macos-arm64").is_none());
 
         fs::write(
             releases.path().join("rtd-testnet-v1.0.0-macos-arm64.tgz"),
             b"",
         )
         .unwrap();
-        let found = suiup_tarball_in(releases.path(), "1.0.0", "macos-arm64").unwrap();
+        let found = rtdup_tarball_in(releases.path(), "1.0.0", "macos-arm64").unwrap();
         assert_eq!(
             found.file_name().unwrap(),
             "rtd-testnet-v1.0.0-macos-arm64.tgz"
         );
 
         // A different version does not match.
-        assert!(suiup_tarball_in(releases.path(), "2.0.0", "macos-arm64").is_none());
+        assert!(rtdup_tarball_in(releases.path(), "2.0.0", "macos-arm64").is_none());
     }
 }

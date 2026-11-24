@@ -3,9 +3,9 @@
 
 use futures::StreamExt;
 use rtd_kvstore::{BigTableClient, KeyValueStoreReader};
-use rtd_rpc::proto::sui::rpc::v2::BatchGetObjectsRequest;
-use rtd_rpc::proto::sui::rpc::v2::BatchGetObjectsResponse;
-use rtd_rpc::proto::sui::rpc::v2::{GetObjectRequest, GetObjectResponse, GetObjectResult};
+use rtd_rpc::proto::rtd::rpc::v2::BatchGetObjectsRequest;
+use rtd_rpc::proto::rtd::rpc::v2::BatchGetObjectsResponse;
+use rtd_rpc::proto::rtd::rpc::v2::{GetObjectRequest, GetObjectResponse, GetObjectResult};
 use rtd_rpc_api::{
     ObjectNotFoundError, RpcError, grpc::v2::ledger_service::validate_get_object_requests,
 };

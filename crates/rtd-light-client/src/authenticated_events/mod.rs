@@ -16,10 +16,10 @@ use move_core_types::identifier::Identifier;
 use std::sync::Arc;
 use std::time::Duration;
 use rtd_rpc::field::{FieldMask, FieldMaskUtil};
-use rtd_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
-use rtd_rpc::proto::sui::rpc::v2::{Event as ProtoEvent, GetCheckpointRequest, GetEpochRequest};
-use rtd_rpc::proto::sui::rpc::v2alpha::proof_service_client::ProofServiceClient;
-use rtd_rpc::proto::sui::rpc::v2alpha::{
+use rtd_rpc::proto::rtd::rpc::v2::ledger_service_client::LedgerServiceClient;
+use rtd_rpc::proto::rtd::rpc::v2::{Event as ProtoEvent, GetCheckpointRequest, GetEpochRequest};
+use rtd_rpc::proto::rtd::rpc::v2alpha::proof_service_client::ProofServiceClient;
+use rtd_rpc::proto::rtd::rpc::v2alpha::{
     GetCheckpointObjectProofResponse, get_checkpoint_object_proof_response,
 };
 use rtd_types::accumulator_root::{EventStreamHead, derive_event_stream_head_object_id};
@@ -547,7 +547,7 @@ impl AuthenticatedEventsClient {
 
         let mut proof_client = self.proof_service.clone();
 
-        let request = rtd_rpc::proto::sui::rpc::v2alpha::GetCheckpointObjectProofRequest::default()
+        let request = rtd_rpc::proto::rtd::rpc::v2alpha::GetCheckpointObjectProofRequest::default()
             .with_object_id(stream_object_id.to_string())
             .with_checkpoint(checkpoint);
 
@@ -602,7 +602,7 @@ impl AuthenticatedEventsClient {
     ) -> Result<Option<(EventStreamHead, u64)>, ClientError> {
         let mut ledger_client = self.ledger_service.clone();
 
-        let mut request = rtd_rpc::proto::sui::rpc::v2::GetObjectRequest::default();
+        let mut request = rtd_rpc::proto::rtd::rpc::v2::GetObjectRequest::default();
         request.object_id = Some(stream_object_id.to_string());
         request.read_mask = Some(FieldMask::from_paths(["bcs"]));
 

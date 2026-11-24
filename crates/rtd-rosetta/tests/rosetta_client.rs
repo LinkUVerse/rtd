@@ -28,7 +28,7 @@ use rtd_rosetta::types::{
 use rtd_rosetta::{RosettaOfflineServer, RosettaOnlineServer};
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
+use rtd_rpc::proto::rtd::rpc::v2::GetCheckpointRequest;
 use rtd_types::base_types::RtdAddress;
 use rtd_types::crypto::RtdSignature;
 use rtd_types::digests::{ChainIdentifier, CheckpointDigest};

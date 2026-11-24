@@ -11,7 +11,7 @@ use rtd_keys::keystore::AccountKeystore;
 use rtd_rosetta::{CoinMetadataCache, operations::Operations};
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     BatchGetObjectsRequest, GetEpochRequest, GetObjectRequest, GetTransactionRequest,
 };
 use rtd_types::{

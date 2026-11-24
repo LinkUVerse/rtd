@@ -77,7 +77,7 @@ Response: {
         {
           "cursor": "AAABDCgBOgIQBEoECAIQAQEAAgAAAAAAAAABAAAAAAAAAA==",
           "node": {
-            "digest": "6kKARDwDrTYfW7GSuitycDTSrScADQ6emTbQcCkgJS4t",
+            "digest": "6kKARDwDrTYfW7GRtdtycDTSrScADQ6emTbQcCkgJS4t",
             "kind": {
               "__typename": "ProgrammableTransaction"
             },
@@ -117,7 +117,7 @@ Response: {
         {
           "cursor": "AAABDCgBOgIQBEoECAIQAQEAAgAAAAAAAAABAAAAAAAAAA==",
           "node": {
-            "digest": "6kKARDwDrTYfW7GSuitycDTSrScADQ6emTbQcCkgJS4t",
+            "digest": "6kKARDwDrTYfW7GRtdtycDTSrScADQ6emTbQcCkgJS4t",
             "kind": {
               "__typename": "ProgrammableTransaction"
             },

@@ -305,7 +305,7 @@ impl BigTableClient {
     ) -> Result<Self> {
         let config = pool_config;
         // RTD self-hosted archive path: the local HBase gateway speaks the
-        // Bigtable wire protocol with mTLS and no Google credentials. Sui/GCP
+        // Bigtable wire protocol with mTLS and no Google credentials. Rtd/GCP
         // deployments leave this unset and keep the upstream Bigtable path.
         if let Some(gateway_url) = std::env::var("RTD_HBASE_GATEWAY_ENDPOINT").ok() {
             if credentials_path.is_some() {

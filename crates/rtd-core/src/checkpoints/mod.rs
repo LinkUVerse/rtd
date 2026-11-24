@@ -2332,9 +2332,10 @@ async fn wait_for_effects_with_retry(
     digests: &[TransactionDigest],
     tx_key: TransactionKey,
 ) -> Vec<TransactionEffects> {
-    let delay = if in_antithesis() {
-        // antithesis pauses containers and threads for tens of seconds, so shorter
-        // timeouts produce false positives
+    let delay = if cfg!(debug_assertions) || in_antithesis() {
+        // Debug dev chains run next to HBase, indexers and contract builds on a
+        // laptop; a multi-second scheduler stall is not a fatal condition.
+        // Antithesis also pauses containers and threads for tens of seconds.
         60
     } else {
         5

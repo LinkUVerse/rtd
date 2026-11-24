@@ -21,7 +21,7 @@ use rtd_json_rpc_types::BcsEvent;
 use rtd_json_rpc_types::RtdEvent;
 use rtd_json_rpc_types::RtdExecutionStatus;
 use rtd_rpc::field::{FieldMask, FieldMaskUtil};
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     Checkpoint, ExecuteTransactionRequest, ExecutedTransaction, GetCheckpointRequest,
     GetObjectRequest, GetServiceInfoRequest, GetTransactionRequest, Object,
     Transaction as ProtoTransaction, UserSignature as ProtoUserSignature,
@@ -684,7 +684,7 @@ impl RtdClientInner for rtd_rpc_api::Client {
         tx: Transaction,
     ) -> Result<ExecuteTransactionResult, BridgeError> {
         use move_core_types::language_storage::StructTag;
-        use rtd_rpc::proto::sui::rpc::v2::ExecutedTransaction as ProtoExecutedTransaction;
+        use rtd_rpc::proto::rtd::rpc::v2::ExecutedTransaction as ProtoExecutedTransaction;
         use rtd_sdk_types::SignedTransaction;
 
         let signed_tx: SignedTransaction = tx.try_into().map_err(|e| {

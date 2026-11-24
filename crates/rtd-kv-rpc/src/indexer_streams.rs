@@ -183,7 +183,7 @@ mod tests {
     use rtd_kvstore::rpc::proto::v1alpha::watermark_service_server::WatermarkServiceServer;
     use rtd_kvstore::rpc::watermark_service::WatermarkService;
     use rtd_kvstore::testing::MockBigtableServer;
-    use rtd_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+    use rtd_rpc::proto::rtd::rpc::v2::GetServiceInfoResponse;
     use rtd_rpc_api::proto::timestamp_ms_to_proto;
     use tokio::time::sleep;
     use tokio::time::timeout;

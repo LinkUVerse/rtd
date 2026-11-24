@@ -26,11 +26,11 @@ use rtd_kvstore::TX_SEQ_DIGEST_PIPELINE;
 use rtd_package_resolver::PackageStore;
 use rtd_package_resolver::PackageStoreWithLruCache;
 use rtd_package_resolver::Resolver;
-use rtd_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
-use rtd_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
-use rtd_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
-use rtd_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageService;
-use rtd_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageServiceServer;
+use rtd_rpc::proto::rtd::rpc::v2::GetServiceInfoResponse;
+use rtd_rpc::proto::rtd::rpc::v2::ledger_service_server::LedgerService;
+use rtd_rpc::proto::rtd::rpc::v2::ledger_service_server::LedgerServiceServer;
+use rtd_rpc::proto::rtd::rpc::v2::move_package_service_server::MovePackageService;
+use rtd_rpc::proto::rtd::rpc::v2::move_package_service_server::MovePackageServiceServer;
 use rtd_rpc_api::ServerVersion;
 use rtd_types::digests::ChainIdentifier;
 use rtd_types::message_envelope::Message;
@@ -434,7 +434,17 @@ fn spawn_grpc_web_listener(
             monotonic_read_wait_timeout,
         ))
         // Outermost: translates gRPC-Web frames before the layers above see them.
-        .layer(GrpcWebLayer::new());
+        .layer(GrpcWebLayer::new())
+        // This listener exists for a browser on the same machine. Answer the
+        // CORS preflight the same way the fullnode does, or the extension sees
+        // the OPTIONS 400 and reports the archive as unavailable.
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+                .allow_origin(tower_http::cors::Any)
+                .allow_headers(tower_http::cors::Any)
+                .expose_headers(tower_http::cors::Any),
+        );
 
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let service = rtd_futures::service::Service::new()
@@ -688,7 +698,7 @@ impl KvRpcServer {
         let file_descriptor_sets: Vec<&'static [u8]> = vec![
             rtd_rpc_api::proto::google::protobuf::FILE_DESCRIPTOR_SET,
             rtd_rpc_api::proto::google::rpc::FILE_DESCRIPTOR_SET,
-            rtd_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
+            rtd_rpc::proto::rtd::rpc::v2::FILE_DESCRIPTOR_SET,
         ];
 
         let registry = config.metrics_registry.unwrap_or_default();

@@ -19,7 +19,7 @@ use rtd_rosetta::types::{CurveType, PrefundedAccount, RtdEnv};
 use rtd_rosetta::{RosettaOfflineServer, RosettaOnlineServer, RTD};
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::client::HeadersInterceptor;
-use rtd_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
+use rtd_rpc::proto::rtd::rpc::v2::GetServiceInfoRequest;
 use rtd_types::base_types::RtdAddress;
 use rtd_types::crypto::{KeypairTraits, RtdKeyPair, ToFromBytes};
 use rtd_types::digests::{ChainIdentifier, CheckpointDigest};

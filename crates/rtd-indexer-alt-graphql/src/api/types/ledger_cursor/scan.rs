@@ -14,8 +14,8 @@ use std::ops::RangeInclusive;
 use bytes::Bytes;
 use rtd_indexer_alt_reader::ledger_grpc_reader::PageBoundary;
 use rtd_indexer_alt_reader::ledger_grpc_reader::StreamPage;
-use rtd_rpc::proto::sui::rpc::v2;
-use rtd_rpc::proto::sui::rpc::v2::QueryEndReason;
+use rtd_rpc::proto::rtd::rpc::v2;
+use rtd_rpc::proto::rtd::rpc::v2::QueryEndReason;
 
 use crate::api::types::ledger_cursor::LedgerCursor;
 use crate::api::types::ledger_cursor::LedgerKey;

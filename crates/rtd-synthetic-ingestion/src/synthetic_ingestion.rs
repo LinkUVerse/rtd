@@ -5,7 +5,7 @@ use prost::Message;
 use simulacrum::Simulacrum;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use rtd_rpc::proto::sui::rpc::v2::Checkpoint as ProtoCheckpoint;
+use rtd_rpc::proto::rtd::rpc::v2::Checkpoint as ProtoCheckpoint;
 use rtd_test_transaction_builder::TestTransactionBuilder;
 use rtd_types::crypto::get_account_key_pair;
 use rtd_types::effects::TransactionEffectsAPI;
@@ -116,7 +116,7 @@ mod tests {
     use crate::synthetic_ingestion::generate_ingestion;
     use prost::Message;
     use std::path::PathBuf;
-    use rtd_rpc::proto::sui::rpc::v2::Checkpoint as ProtoCheckpoint;
+    use rtd_rpc::proto::rtd::rpc::v2::Checkpoint as ProtoCheckpoint;
     use rtd_types::full_checkpoint_content::Checkpoint;
     use rtd_types::full_checkpoint_content::CheckpointData;
 

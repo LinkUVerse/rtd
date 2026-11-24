@@ -47,7 +47,7 @@ use tokio::test;
 // A valid ML-DSA-65 keystore blob (flag 0x07 || seed 0x02 * 32) in bech32;
 // crate `rtd` has no fastcrypto-pq dependency, so tests decode this instead
 // of generating a keypair.
-const MLDSA65_TEST_SUIPRIVKEY: &str =
+const MLDSA65_TEST_RTDPRIVKEY: &str =
     "rtdprivkey1qupqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqywvyjyv";
 
 const TEST_MNEMONIC: &str = "result crisp session latin must fruit genuine question prevent start coconut brave speak student dismiss";
@@ -87,7 +87,7 @@ async fn test_flag_in_signature_and_keypair() -> Result<(), anyhow::Error> {
         .import(None, RtdKeyPair::Ed25519(get_key_pair().1))
         .await?;
     keystore
-        .import(None, RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap())
+        .import(None, RtdKeyPair::decode(MLDSA65_TEST_RTDPRIVKEY).unwrap())
         .await?;
 
     for pk in keystore.entries() {
@@ -184,7 +184,7 @@ async fn test_read_write_keystore_with_flag() {
     assert!(kp_ed_read.is_err());
 
     // create ML-DSA-65 keypair
-    let kp_mldsa = RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap();
+    let kp_mldsa = RtdKeyPair::decode(MLDSA65_TEST_RTDPRIVKEY).unwrap();
     let addr_mldsa: RtdAddress = (&kp_mldsa.public()).into();
     let fp_mldsa = dir.path().join(format!("{}.key", addr_mldsa));
     let fp_mldsa_2 = fp_mldsa.clone();
@@ -752,7 +752,7 @@ async fn test_sign_command() -> Result<(), anyhow::Error> {
 
 #[tokio::test]
 async fn keytool_list_abbreviates_mldsa65_keys_only() {
-    let mldsa = Key::from(&RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap());
+    let mldsa = Key::from(&RtdKeyPair::decode(MLDSA65_TEST_RTDPRIVKEY).unwrap());
     let ed25519_kp = RtdKeyPair::Ed25519(get_key_pair().1);
     let full_mldsa = mldsa.public_base64_key.clone();
     let full_ed25519 = Key::from(&ed25519_kp).public_base64_key.clone();

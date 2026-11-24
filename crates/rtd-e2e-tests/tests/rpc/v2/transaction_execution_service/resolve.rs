@@ -7,27 +7,27 @@ use shared_crypto::intent::Intent;
 use rtd_keys::keystore::AccountKeystore;
 use rtd_macros::sim_test;
 use rtd_rpc::proto::google::rpc::ErrorInfo;
-use rtd_rpc::proto::sui::rpc::v2::Argument;
-use rtd_rpc::proto::sui::rpc::v2::Bcs;
-use rtd_rpc::proto::sui::rpc::v2::Command;
-use rtd_rpc::proto::sui::rpc::v2::ErrorReason;
-use rtd_rpc::proto::sui::rpc::v2::ExecuteTransactionRequest;
-use rtd_rpc::proto::sui::rpc::v2::ExecutionError;
-use rtd_rpc::proto::sui::rpc::v2::GasPayment;
-use rtd_rpc::proto::sui::rpc::v2::Input;
-use rtd_rpc::proto::sui::rpc::v2::MoveCall;
-use rtd_rpc::proto::sui::rpc::v2::ObjectReference;
-use rtd_rpc::proto::sui::rpc::v2::ProgrammableTransaction;
-use rtd_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
-use rtd_rpc::proto::sui::rpc::v2::Transaction;
-use rtd_rpc::proto::sui::rpc::v2::TransactionExpiration as ProtoTransactionExpiration;
-use rtd_rpc::proto::sui::rpc::v2::TransactionKind;
-use rtd_rpc::proto::sui::rpc::v2::TransferObjects;
-use rtd_rpc::proto::sui::rpc::v2::UserSignature;
-use rtd_rpc::proto::sui::rpc::v2::execution_error::ExecutionErrorKind;
-use rtd_rpc::proto::sui::rpc::v2::simulate_transaction_request::TransactionChecks as ProtoTransactionChecks;
-use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-use rtd_rpc::proto::sui::rpc::v2::transaction_expiration::TransactionExpirationKind;
+use rtd_rpc::proto::rtd::rpc::v2::Argument;
+use rtd_rpc::proto::rtd::rpc::v2::Bcs;
+use rtd_rpc::proto::rtd::rpc::v2::Command;
+use rtd_rpc::proto::rtd::rpc::v2::ErrorReason;
+use rtd_rpc::proto::rtd::rpc::v2::ExecuteTransactionRequest;
+use rtd_rpc::proto::rtd::rpc::v2::ExecutionError;
+use rtd_rpc::proto::rtd::rpc::v2::GasPayment;
+use rtd_rpc::proto::rtd::rpc::v2::Input;
+use rtd_rpc::proto::rtd::rpc::v2::MoveCall;
+use rtd_rpc::proto::rtd::rpc::v2::ObjectReference;
+use rtd_rpc::proto::rtd::rpc::v2::ProgrammableTransaction;
+use rtd_rpc::proto::rtd::rpc::v2::SimulateTransactionRequest;
+use rtd_rpc::proto::rtd::rpc::v2::Transaction;
+use rtd_rpc::proto::rtd::rpc::v2::TransactionExpiration as ProtoTransactionExpiration;
+use rtd_rpc::proto::rtd::rpc::v2::TransactionKind;
+use rtd_rpc::proto::rtd::rpc::v2::TransferObjects;
+use rtd_rpc::proto::rtd::rpc::v2::UserSignature;
+use rtd_rpc::proto::rtd::rpc::v2::execution_error::ExecutionErrorKind;
+use rtd_rpc::proto::rtd::rpc::v2::simulate_transaction_request::TransactionChecks as ProtoTransactionChecks;
+use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+use rtd_rpc::proto::rtd::rpc::v2::transaction_expiration::TransactionExpirationKind;
 use rtd_rpc_api::Client;
 use rtd_types::base_types::RtdAddress;
 use rtd_types::effects::TransactionEffectsAPI;
@@ -38,7 +38,7 @@ use rtd_types::transaction::{ObjectArg, TransactionData, TransactionDataAPI};
 use test_cluster::{TestCluster, TestClusterBuilder};
 
 fn proto_to_response(
-    proto: rtd_rpc::proto::sui::rpc::v2::SimulateTransactionResponse,
+    proto: rtd_rpc::proto::rtd::rpc::v2::SimulateTransactionResponse,
 ) -> (
     rtd_types::transaction::TransactionData,
     rtd_types::effects::TransactionEffects,
@@ -844,7 +844,7 @@ async fn resolve_transaction_insufficient_gas_with_payment_objects() {
     // Execute transaction and wait for checkpoint so indexes are updated
     let mut client = rtd_rpc::Client::new(test_cluster.rpc_url()).unwrap();
 
-    let mut transaction = rtd_rpc::proto::sui::rpc::v2::Transaction::default();
+    let mut transaction = rtd_rpc::proto::rtd::rpc::v2::Transaction::default();
     transaction.bcs = Some(Bcs::serialize(signed_tx.transaction_data()).unwrap());
 
     let signatures = signed_tx

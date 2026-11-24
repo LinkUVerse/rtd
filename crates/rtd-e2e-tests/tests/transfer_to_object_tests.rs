@@ -266,8 +266,8 @@ impl TestEnvironment {
         child: ObjectRef,
         function: &'static str,
     ) -> anyhow::Result<()> {
-        use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-        use rtd_rpc::proto::sui::rpc::v2::{
+        use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+        use rtd_rpc::proto::rtd::rpc::v2::{
             Argument, Command, Input, MoveCall, ProgrammableTransaction,
             SimulateTransactionRequest, Transaction, TransactionKind,
         };

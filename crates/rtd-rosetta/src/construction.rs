@@ -11,7 +11,7 @@ use fastcrypto::encoding::{Encoding, Hex};
 use fastcrypto::hash::HashFunction;
 use prost_types::FieldMask;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     ExecuteTransactionRequest, SimulateTransactionRequest, UserSignature,
     simulate_transaction_request::TransactionChecks,
 };

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 use rtd_rpc::client::Client;
-use rtd_rpc::proto::sui::rpc::v2::{GetBalanceRequest, Object, owner::OwnerKind};
+use rtd_rpc::proto::rtd::rpc::v2::{GetBalanceRequest, Object, owner::OwnerKind};
 use rtd_sdk_types::{Address, StructTag};
 use rtd_types::base_types::{ObjectID, ObjectRef, SequenceNumber, RtdAddress};
 use rtd_types::gas_coin::GAS;
@@ -70,7 +70,7 @@ impl TryConstructTransaction for PayRtd {
         let all_coins = client
             .select_up_to_n_largest_coins(
                 &Address::from(sender),
-                &StructTag::sui().into(),
+                &StructTag::rtd().into(),
                 1500,
                 &[],
             )

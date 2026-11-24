@@ -21,7 +21,7 @@ use rtd_rosetta::types::{
 use rtd_rosetta::types::{Currencies, OperationType, TransactionIdentifierResponse};
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{GetCheckpointRequest, GetEpochRequest, GetTransactionRequest};
+use rtd_rpc::proto::rtd::rpc::v2::{GetCheckpointRequest, GetEpochRequest, GetTransactionRequest};
 
 mod test_utils;
 use rtd_swarm_config::genesis_config::{DEFAULT_GAS_AMOUNT, DEFAULT_NUMBER_OF_OBJECT_PER_ACCOUNT};
@@ -1145,7 +1145,7 @@ async fn test_balance_from_obj_paid_eq_gas() {
     const AMOUNT: i128 = 2999180;
     let client = GrpcClient::new(test_cluster.rpc_url()).unwrap();
 
-    use rtd_rpc::proto::sui::rpc::v2::{
+    use rtd_rpc::proto::rtd::rpc::v2::{
         BalanceChange, Bcs, ExecutedTransaction, GetTransactionResponse, Transaction,
         TransactionEffects,
     };
@@ -2152,7 +2152,7 @@ async fn test_consolidate_all_staked_rtd_to_fungible() {
 
     // Verify: StakedRtd should be gone, FungibleStakedRtd should exist
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let staked_rtd_request = ListOwnedObjectsRequest::default()
         .with_owner(sender.to_string())
@@ -2195,7 +2195,7 @@ async fn test_consolidate_all_staked_rtd_to_fungible() {
 #[tokio::test]
 async fn test_consolidate_multiple_staked_rtd() {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let sender = test_cluster.get_address_0();
@@ -2337,7 +2337,7 @@ async fn test_consolidate_multiple_staked_rtd() {
 #[tokio::test]
 async fn test_consolidate_with_preexisting_fss() {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let sender = test_cluster.get_address_0();
@@ -2550,7 +2550,7 @@ async fn test_consolidate_with_preexisting_fss() {
 #[tokio::test]
 async fn test_consolidate_fss_only_merge() {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let sender = test_cluster.get_address_0();
@@ -2729,7 +2729,7 @@ async fn test_consolidate_fss_only_merge() {
 #[tokio::test]
 async fn test_consolidate_multi_validator_isolation() {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let test_cluster = TestClusterBuilder::new()
         .with_num_validators(2)
@@ -2958,7 +2958,7 @@ async fn test_consolidate_noop_no_stakes() {
 #[tokio::test]
 async fn test_consolidate_noop_single_fss() {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let sender = test_cluster.get_address_0();
@@ -3367,7 +3367,7 @@ async fn test_fungible_staked_rtd_value() -> Result<()> {
     // Convert StakedRtd to FungibleStakedRtd
     // First, find the StakedRtd object
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let list_request = ListOwnedObjectsRequest::default()
         .with_owner(address.to_string())
@@ -3546,7 +3546,7 @@ async fn test_merge_and_redeem_fungible_staked_rtd() {
 
     // Convert StakedRtd -> FSS
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let list_request = ListOwnedObjectsRequest::default()
         .with_owner(sender.to_string())
@@ -3682,7 +3682,7 @@ async fn setup_fss_for_validator(
     Vec<tokio::task::JoinHandle<()>>,
 ) {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let sender = test_cluster.get_address_0();
@@ -3861,7 +3861,7 @@ async fn run_redeem_flow(
 
 async fn count_fss_objects(client: &mut GrpcClient, owner: RtdAddress) -> (usize, u64) {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let fss_request = ListOwnedObjectsRequest::default()
         .with_owner(owner.to_string())
@@ -4013,7 +4013,7 @@ async fn test_redeem_single_fss_partial() {
 #[tokio::test]
 async fn test_redeem_fss_from_inactive_validator() {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
     use rtd_test_transaction_builder::TestTransactionBuilder;
 
     let test_cluster = TestClusterBuilder::new()
@@ -4181,7 +4181,7 @@ async fn transaction_net_gas_cost(client: &mut GrpcClient, tx_hash: &str) -> i12
 #[tokio::test]
 async fn test_redeem_multi_validator_isolation() {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let test_cluster = TestClusterBuilder::new()
         .with_num_validators(2)
@@ -4547,7 +4547,7 @@ async fn convert_all_staked_to_fss_directly(
     sender: RtdAddress,
 ) {
     use futures::TryStreamExt;
-    use rtd_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest;
+    use rtd_rpc::proto::rtd::rpc::v2::ListOwnedObjectsRequest;
 
     let staked_req = ListOwnedObjectsRequest::default()
         .with_owner(sender.to_string())

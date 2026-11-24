@@ -34,7 +34,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use http::HeaderMap;
-use rtd_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+use rtd_rpc::proto::rtd::rpc::v2::GetServiceInfoResponse;
 use rtd_rpc_api::RpcError;
 use tokio::sync::watch;
 use tonic::Status;
@@ -43,7 +43,7 @@ use tower::Service;
 
 /// Checkpoint the client has already observed, as decimal ASCII. A server serves the request only
 /// once it can serve data up to at least this checkpoint.
-pub const X_SUI_MIN_CHECKPOINT: &str = "x-rtd-min-checkpoint";
+pub const X_RTD_MIN_CHECKPOINT: &str = "x-rtd-min-checkpoint";
 
 /// The view of the ledger a request is served at: this replica's cached service info when
 /// [`AdmissionLayer`] admitted the request, `None` if the replica had none yet.
@@ -183,14 +183,14 @@ async fn admit(
 /// The checkpoint `headers` asks the server to have reached, or `None` when the request does not
 /// ask for a monotonic read.
 fn extract_min_checkpoint(headers: &HeaderMap) -> Result<Option<u64>, Status> {
-    let Some(value) = headers.get(X_SUI_MIN_CHECKPOINT) else {
+    let Some(value) = headers.get(X_RTD_MIN_CHECKPOINT) else {
         return Ok(None);
     };
 
     // A header is not a request-body field, so this carries no `BadRequest` detail, whose `field`
     // must name a protobuf field path.
     let invalid =
-        |detail: String| Status::invalid_argument(format!("{X_SUI_MIN_CHECKPOINT}: {detail}"));
+        |detail: String| Status::invalid_argument(format!("{X_RTD_MIN_CHECKPOINT}: {detail}"));
 
     let value = value
         .to_str()
@@ -205,7 +205,7 @@ fn extract_min_checkpoint(headers: &HeaderMap) -> Result<Option<u64>, Status> {
 #[cfg(test)]
 impl crate::KvRpcServer {
     /// `message` as a request admitted at this replica's current view, as [`AdmissionLayer`]
-    /// admits a request without [`X_SUI_MIN_CHECKPOINT`].
+    /// admits a request without [`X_RTD_MIN_CHECKPOINT`].
     pub(crate) fn admitted_request<T>(&self, message: T) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
         request
@@ -245,7 +245,7 @@ mod tests {
             }),
         );
         let mut request = http::Request::new(());
-        request.headers_mut().insert(X_SUI_MIN_CHECKPOINT, 5.into());
+        request.headers_mut().insert(X_RTD_MIN_CHECKPOINT, 5.into());
         let mut response = Box::pin(admission.oneshot(request));
 
         tokio::time::timeout(Duration::from_millis(50), &mut response)

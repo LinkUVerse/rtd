@@ -195,7 +195,7 @@ pub trait SubmitToConsensus: Sync + Send + 'static {
 
     /// Submits a system transaction to consensus once, without waiting for it to
     /// be sequenced and without retrying if it is garbage collected, bounded by
-    /// `timeout`. Suits periodic, self-superseding messages (e.g. execution time
+    /// `timeout`. Rtdts periodic, self-superseding messages (e.g. execution time
     /// observations) where a missed submission is replaced by the next one.
     ///
     /// For system transactions only. User transactions are rejected:

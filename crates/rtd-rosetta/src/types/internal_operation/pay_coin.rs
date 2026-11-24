@@ -8,7 +8,7 @@ use std::str::FromStr;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::TypeTag;
 use rtd_rpc::client::Client;
-use rtd_rpc::proto::sui::rpc::v2::{GetBalanceRequest, Object, owner::OwnerKind};
+use rtd_rpc::proto::rtd::rpc::v2::{GetBalanceRequest, Object, owner::OwnerKind};
 use rtd_sdk_types::{Address, TypeTag as SdkTypeTag};
 use rtd_types::RTD_FRAMEWORK_PACKAGE_ID;
 use rtd_types::base_types::{ObjectID, ObjectRef, SequenceNumber, RtdAddress};

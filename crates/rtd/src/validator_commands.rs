@@ -13,7 +13,7 @@ use std::{
 use rtd_genesis_builder::validator_info::GenesisValidatorInfo;
 use url::{ParseError, Url};
 
-use rtd_rpc::proto::sui::rpc::v2 as proto;
+use rtd_rpc::proto::rtd::rpc::v2 as proto;
 use rtd_rpc_api::Client;
 use rtd_rpc_api::client::ExecutedTransaction;
 use rtd_types::{

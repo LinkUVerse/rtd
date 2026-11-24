@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use rtd_rpc::client::Client;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{GetEpochRequest, ListOwnedObjectsRequest};
+use rtd_rpc::proto::rtd::rpc::v2::{GetEpochRequest, ListOwnedObjectsRequest};
 use rtd_sdk_types::Address;
 use rtd_types::base_types::{ObjectID, ObjectRef, RtdAddress};
 use rtd_types::programmable_transaction_builder::ProgrammableTransactionBuilder;

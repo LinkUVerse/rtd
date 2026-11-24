@@ -963,7 +963,7 @@ impl From<crate::execution_status::ExecutionErrorKind> for ExecutionError {
             crate::execution_status::ExecutionErrorKind::InsufficientCoinBalance => Self::InsufficientCoinBalance,
             crate::execution_status::ExecutionErrorKind::CoinBalanceOverflow => Self::CoinBalanceOverflow,
             crate::execution_status::ExecutionErrorKind::PublishErrorNonZeroAddress => Self::PublishErrorNonZeroAddress,
-            crate::execution_status::ExecutionErrorKind::RtdMoveVerificationError => Self::SuiMoveVerificationError,
+            crate::execution_status::ExecutionErrorKind::RtdMoveVerificationError => Self::RtdMoveVerificationError,
             crate::execution_status::ExecutionErrorKind::MovePrimitiveRuntimeError(move_location_opt) => Self::MovePrimitiveRuntimeError { location: move_location_opt.0.map(Into::into) },
             crate::execution_status::ExecutionErrorKind::MoveAbort(move_location, code) => Self::MoveAbort { location: move_location.into(), code },
             crate::execution_status::ExecutionErrorKind::VMVerificationOrDeserializationError => Self::VmVerificationOrDeserializationError,
@@ -983,7 +983,7 @@ impl From<crate::execution_status::ExecutionErrorKind> for ExecutionError {
             crate::execution_status::ExecutionErrorKind::PackageUpgradeError { upgrade_error } => Self::PackageUpgradeError { kind: upgrade_error.into() },
             crate::execution_status::ExecutionErrorKind::WrittenObjectsTooLarge { current_size, max_size } => Self::WrittenObjectsTooLarge { object_size: current_size, max_object_size:max_size },
             crate::execution_status::ExecutionErrorKind::CertificateDenied => Self::CertificateDenied,
-            crate::execution_status::ExecutionErrorKind::RtdMoveVerificationTimedout => Self::SuiMoveVerificationTimedout,
+            crate::execution_status::ExecutionErrorKind::RtdMoveVerificationTimedout => Self::RtdMoveVerificationTimedout,
             crate::execution_status::ExecutionErrorKind::SharedObjectOperationNotAllowed => Self::ConsensusObjectOperationNotAllowed,
             crate::execution_status::ExecutionErrorKind::InputObjectDeleted => Self::InputObjectDeleted,
             crate::execution_status::ExecutionErrorKind::ExecutionCancelledDueToSharedObjectCongestion { congested_objects } => Self::ExecutionCanceledDueToConsensusObjectCongestion { congested_objects: congested_objects.0.into_iter().map(Into::into).collect() },
@@ -1036,7 +1036,7 @@ impl From<ExecutionError> for crate::execution_status::ExecutionErrorKind {
             ExecutionError::InsufficientCoinBalance => Self::InsufficientCoinBalance,
             ExecutionError::CoinBalanceOverflow => Self::CoinBalanceOverflow,
             ExecutionError::PublishErrorNonZeroAddress => Self::PublishErrorNonZeroAddress,
-            ExecutionError::SuiMoveVerificationError => Self::RtdMoveVerificationError,
+            ExecutionError::RtdMoveVerificationError => Self::RtdMoveVerificationError,
             ExecutionError::MovePrimitiveRuntimeError { location } => {
                 Self::MovePrimitiveRuntimeError(crate::execution_status::MoveLocationOpt(
                     location.map(Into::into),
@@ -1096,7 +1096,7 @@ impl From<ExecutionError> for crate::execution_status::ExecutionErrorKind {
                 max_size: max_object_size,
             },
             ExecutionError::CertificateDenied => Self::CertificateDenied,
-            ExecutionError::SuiMoveVerificationTimedout => Self::RtdMoveVerificationTimedout,
+            ExecutionError::RtdMoveVerificationTimedout => Self::RtdMoveVerificationTimedout,
             ExecutionError::ConsensusObjectOperationNotAllowed => {
                 Self::SharedObjectOperationNotAllowed
             }

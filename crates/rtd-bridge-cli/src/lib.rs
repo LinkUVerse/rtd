@@ -33,7 +33,7 @@ use rtd_bridge::utils::{EthSignerProvider, get_eth_signer_provider};
 use rtd_config::Config;
 use rtd_keys::keypair_file::read_key;
 use rtd_rpc::field::{FieldMask, FieldMaskUtil};
-use rtd_rpc::proto::sui::rpc::v2::GetObjectRequest;
+use rtd_rpc::proto::rtd::rpc::v2::GetObjectRequest;
 use rtd_rpc_api::Client;
 use rtd_types::base_types::RtdAddress;
 use rtd_types::base_types::{ObjectID, ObjectRef};

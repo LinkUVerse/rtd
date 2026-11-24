@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use rtd_rpc::client::Client;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{ListDynamicFieldsRequest, ListOwnedObjectsRequest};
+use rtd_rpc::proto::rtd::rpc::v2::{ListDynamicFieldsRequest, ListOwnedObjectsRequest};
 use rtd_types::base_types::{ObjectID, ObjectRef, RtdAddress};
 use rtd_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use rtd_types::rpc_proto_conversions::ObjectReferenceExt;
@@ -572,7 +572,7 @@ async fn try_read_object_contents(
     client: &mut Client,
     object_id: ObjectID,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let request = rtd_rpc::proto::sui::rpc::v2::GetObjectRequest::default()
+    let request = rtd_rpc::proto::rtd::rpc::v2::GetObjectRequest::default()
         .with_object_id(object_id.to_string())
         .with_read_mask(FieldMask::from_paths(["contents"]));
     let response = match client.ledger_client().get_object(request).await {

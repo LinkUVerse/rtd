@@ -10,7 +10,7 @@ use shared_crypto::intent::Intent;
 use rtd_keys::keystore::{AccountKeystore, Keystore};
 use rtd_move_build::BuildConfig;
 use rtd_rpc::client::Client as GrpcClient;
-use rtd_rpc::proto::sui::rpc::v2::ExecutedTransaction;
+use rtd_rpc::proto::rtd::rpc::v2::ExecutedTransaction;
 use rtd_types::base_types::{ObjectID, ObjectRef, RtdAddress};
 use rtd_types::coin::COIN_MODULE_NAME;
 use rtd_types::programmable_transaction_builder::ProgrammableTransactionBuilder;

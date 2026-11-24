@@ -6,14 +6,14 @@ use crate::proof::ocs::OCSInclusionProof;
 use fastcrypto::hash::Blake2b256;
 use fastcrypto::merkle::{MerkleProof as FastcryptoMerkleProof, Node};
 use std::str::FromStr;
-use rtd_rpc::proto::sui::rpc::v2alpha::{
+use rtd_rpc::proto::rtd::rpc::v2alpha::{
     MerkleNode as ProtoMerkleNode, MerkleProof as ProtoMerkleProof,
     OcsInclusionProof as ProtoOcsInclusionProof, merkle_node,
 };
 use rtd_types::base_types::{ObjectID, ObjectRef};
 
 pub(super) fn proto_object_ref_to_rtd_object_ref(
-    proto: &rtd_rpc::proto::sui::rpc::v2::ObjectReference,
+    proto: &rtd_rpc::proto::rtd::rpc::v2::ObjectReference,
 ) -> Result<ObjectRef, ClientError> {
     let object_id_str = proto
         .object_id

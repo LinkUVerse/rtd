@@ -16,7 +16,7 @@ use strum_macros::EnumIter;
 
 use prost::Message;
 use rtd_rpc::proto::google::rpc::{ErrorInfo, Status as RpcStatus};
-use rtd_rpc::proto::sui::rpc::v2::{ErrorReason, ExecutionError};
+use rtd_rpc::proto::rtd::rpc::v2::{ErrorReason, ExecutionError};
 use rtd_types::error::{RtdError, RtdErrorKind};
 
 use crate::types::{BlockHash, OperationType, PublicKey, RtdEnv};

@@ -15,7 +15,7 @@ use rtd_keys::keystore::{AccountKeystore, Keystore};
 use rtd_rosetta::errors::Error;
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     Bcs, ChangedObject, ExecuteTransactionRequest, ExecutedTransaction, GetBalanceRequest,
     GetObjectRequest, GetTransactionRequest, ListOwnedObjectsRequest,
     Transaction as GrpcTransaction, UserSignature,

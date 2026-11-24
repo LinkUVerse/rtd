@@ -21,7 +21,7 @@ use rtd_indexer_alt_framework_store_traits::Connection;
 use rtd_rpc::field::FieldMask;
 use rtd_rpc::field::FieldMaskUtil;
 use rtd_rpc::merge::Merge;
-use rtd_rpc::proto::sui::rpc;
+use rtd_rpc::proto::rtd::rpc;
 use rtd_types::full_checkpoint_content::Checkpoint;
 use rtd_types::test_checkpoint_data_builder::AdvanceEpochConfig;
 use rtd_types::test_checkpoint_data_builder::TestCheckpointBuilder;

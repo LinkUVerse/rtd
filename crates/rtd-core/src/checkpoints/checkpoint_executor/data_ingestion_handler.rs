@@ -11,7 +11,7 @@ use std::path::Path;
 use rtd_rpc::field::FieldMask;
 use rtd_rpc::field::FieldMaskUtil;
 use rtd_rpc::merge::Merge;
-use rtd_rpc::proto::sui::rpc;
+use rtd_rpc::proto::rtd::rpc;
 use rtd_types::effects::TransactionEffectsAPI;
 use rtd_types::error::{RtdErrorKind, RtdResult};
 use rtd_types::full_checkpoint_content::{Checkpoint, ExecutedTransaction, ObjectSet};

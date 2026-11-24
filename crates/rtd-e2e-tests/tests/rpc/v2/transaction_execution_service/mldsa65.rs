@@ -8,8 +8,8 @@ use shared_crypto::intent::{Intent, IntentMessage};
 use rtd_macros::sim_test;
 use rtd_protocol_config::ProtocolConfig;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+use rtd_rpc::proto::rtd::rpc::v2::{
     Bcs, ExecuteTransactionRequest, ExecuteTransactionResponse, ExecutedTransaction,
     SignatureScheme, SimpleSignature, Transaction, UserSignature, user_signature,
 };

@@ -11,12 +11,12 @@ use move_core_types::language_storage::TypeTag;
 use prost_types::FieldMask;
 use serde::{Deserialize, Serialize};
 use rtd_rpc::client::Client;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     BatchGetObjectsRequest, GetObjectRequest, Object, get_object_result,
 };
 
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::{
+use rtd_rpc::proto::rtd::rpc::v2::{
     GasPayment, ObjectReference, ProgrammableTransaction as ProtoProgrammableTransaction,
     SimulateTransactionRequest, Transaction, TransactionKind,
     simulate_transaction_request::TransactionChecks, transaction_kind,

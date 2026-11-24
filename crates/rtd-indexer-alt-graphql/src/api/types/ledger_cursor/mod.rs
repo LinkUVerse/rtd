@@ -19,7 +19,7 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use serde::Deserialize;
 use serde::Serialize;
-use rtd_rpc::proto::sui::rpc::v2;
+use rtd_rpc::proto::rtd::rpc::v2;
 
 use crate::api::scalars::cursor::ByteCursor;
 use crate::api::scalars::cursor::OpaqueCursor;

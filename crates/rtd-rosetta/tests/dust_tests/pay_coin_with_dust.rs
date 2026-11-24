@@ -11,7 +11,7 @@ use rtd_rosetta::CoinMetadataCache;
 use rtd_rosetta::operations::Operations;
 use rtd_rpc::client::Client as GrpcClient;
 use rtd_rpc::field::FieldMaskUtil;
-use rtd_rpc::proto::sui::rpc::v2::GetTransactionRequest;
+use rtd_rpc::proto::rtd::rpc::v2::GetTransactionRequest;
 use test_cluster::TestClusterBuilder;
 
 use super::rosetta_client::start_rosetta_test_server;

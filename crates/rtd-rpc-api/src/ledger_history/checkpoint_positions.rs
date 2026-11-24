@@ -15,8 +15,8 @@
 
 use std::ops::Range;
 
-use rtd_rpc::proto::sui::rpc::v2::ListEventsRequest;
-use rtd_rpc::proto::sui::rpc::v2::ListTransactionsRequest;
+use rtd_rpc::proto::rtd::rpc::v2::ListEventsRequest;
+use rtd_rpc::proto::rtd::rpc::v2::ListTransactionsRequest;
 
 use crate::ErrorReason;
 use crate::RpcError;
@@ -298,8 +298,8 @@ fn require_field_when_set<R, W>(
 
 #[cfg(test)]
 mod tests {
-    use rtd_rpc::proto::sui::rpc::v2::Ordering as ProtoOrdering;
-    use rtd_rpc::proto::sui::rpc::v2::QueryOptions as ProtoQueryOptions;
+    use rtd_rpc::proto::rtd::rpc::v2::Ordering as ProtoOrdering;
+    use rtd_rpc::proto::rtd::rpc::v2::QueryOptions as ProtoQueryOptions;
 
     use crate::ledger_history::cursor::CursorKind;
     use crate::ledger_history::cursor::CursorToken;

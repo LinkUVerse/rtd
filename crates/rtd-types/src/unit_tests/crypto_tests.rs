@@ -121,8 +121,8 @@ proptest! {
         bytes in collection::vec(any::<u8>(), 0..1024)
     ){
         let _apkb = AuthorityPublicKeyBytes::from_bytes(&bytes);
-        let _suisig = Ed25519RtdSignature::from_bytes(&bytes);
-        let _suisig = Secp256k1RtdSignature::from_bytes(&bytes);
+        let _rtdsig = Ed25519RtdSignature::from_bytes(&bytes);
+        let _rtdsig = Secp256k1RtdSignature::from_bytes(&bytes);
         let _pk = PublicKey::try_from_bytes(SignatureScheme::BLS12381, &bytes);
         let _pk = PublicKey::try_from_bytes(SignatureScheme::ED25519, &bytes);
         let _pk = PublicKey::try_from_bytes(SignatureScheme::Secp256k1, &bytes);

@@ -47,7 +47,7 @@ mod test {
         Chain, ExecutionTimeEstimateParams, PerObjectCongestionControlMode, ProtocolConfig,
         ProtocolVersion,
     };
-    use rtd_rpc::proto::sui::rpc::v2::Checkpoint as ProtoCheckpoint;
+    use rtd_rpc::proto::rtd::rpc::v2::Checkpoint as ProtoCheckpoint;
     use rtd_simulator::tempfile::TempDir;
     use rtd_simulator::{SimConfig, configs::*};
     use rtd_surfer::surf_strategy::SurfStrategy;
