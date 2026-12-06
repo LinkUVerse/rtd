@@ -2373,6 +2373,7 @@ impl AuthorityPerEpochStore {
 
         let mut quarantine = self.consensus_quarantine.write();
         let randomness_cursor = quarantine.pending_randomness_cursor();
+        let pending_dkg_output = quarantine.pending_dkg_output();
         let executed_height =
             quarantine.update_highest_executed_checkpoint(seq, self, &mut batch)?;
         if let Some(durable_commit) = quarantine.take_pending_durable_commit() {
@@ -2397,6 +2398,16 @@ impl AuthorityPerEpochStore {
             // a quarantine release. Release is gated on the checkpoint queue being drained, which the
             // deferred randomness roots themselves keep from ever happening, so the cursor used to
             // freeze at the beginning of the epoch and a restart resumed generation from round 1.
+            // The DKG output is release-gated upstream as well. Persisting it with the executed
+            // checkpoint keeps a restart from re-running the ceremony (and therefore from burning
+            // another timeout window) even if release ever stalls again.
+            if let Some(dkg_output) = pending_dkg_output {
+                let tables = self.tables();
+                batch.insert_batch(
+                    &tables.dkg_output_v2,
+                    [(SINGLETON_KEY, &Some(dkg_output))],
+                )?;
+            }
             if let Some((round, commit_timestamp)) = randomness_cursor {
                 let tables = self.tables();
                 batch.insert_batch(

@@ -183,6 +183,25 @@ impl ConsensusHandlerInitializer {
         self.epoch_store
             .prepare_derived_replay_state(self.state.get_transaction_cache_reader().as_ref())
             .expect("failed to prepare derived replay state");
+
+        // Randomness rounds reserve a chunk that is merged into the *next* checkpoint. When rounds can
+        // be reserved at least as often as checkpoints are produced, every checkpoint carries one of
+        // those chunks, the checkpoint queue is never seen empty, quarantined consensus output is
+        // never released, and everything persisted on release (watermarks, DKG output, randomness
+        // cursor) stops advancing. The settings are consensus parameters, so this only reports the
+        // mismatch instead of overriding it.
+        {
+            let config = self.epoch_store.protocol_config();
+            let checkpoint_interval = config.min_checkpoint_interval_ms_as_option().unwrap_or(0);
+            let round_interval = config.random_beacon_min_round_interval_ms();
+            if config.random_beacon() && round_interval < checkpoint_interval {
+                warn!(
+                    random_round_interval_ms = round_interval,
+                    min_checkpoint_interval_ms = checkpoint_interval,
+                    "Randomness rounds are at least as frequent as checkpoints; the checkpoint queue                      will not drain and quarantined consensus output will not be released"
+                );
+            }
+        }
         let new_epoch_start_state = self.epoch_store.epoch_start_state();
         let consensus_committee = new_epoch_start_state.get_consensus_committee();
 

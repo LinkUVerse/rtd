@@ -337,6 +337,9 @@ pub struct RandomnessManager {
 
     // State for randomness generation.
     next_randomness_round: RandomnessRound,
+    /// Timestamp of the newest round this node reserved, kept in memory so the interval gate does not
+    /// read the lagging durable copy.
+    last_reserved_round_timestamp: Option<TimestampMs>,
     highest_completed_round: Arc<Mutex<Option<RandomnessRound>>>,
 
     randomness_receiver_handle: Arc<RandomnessRoundReceiverHandle>,
@@ -457,6 +460,10 @@ impl RandomnessManager {
             dkg_output: OnceCell::new(),
             dkg_timeout_reported: false,
             next_randomness_round: RandomnessRound(0),
+            last_reserved_round_timestamp: tables
+                .randomness_last_round_timestamp
+                .get(&SINGLETON_KEY)
+                .expect("typed_store should not fail"),
             highest_completed_round: Arc::new(Mutex::new(highest_completed_round)),
             randomness_receiver_handle,
         };
@@ -1040,11 +1047,12 @@ impl RandomnessManager {
     ) -> RtdResult<Option<RandomnessRound>> {
         let epoch_store = self.epoch_store()?;
 
-        let last_round_timestamp = epoch_store
-            .get_randomness_last_round_timestamp()
-            .expect("read should not fail");
-
-        if let Some(last_round_timestamp) = last_round_timestamp
+        // The interval gate must use the newest round timestamp this node has produced, not the
+        // durable copy. The durable copy is written with the executed checkpoint, so it lags by the
+        // execution backlog; gating on it lets almost every commit reserve a round. Each reserved
+        // round appends a randomness chunk to the checkpoint queue, the queue then never looks empty,
+        // no quarantined output is ever released, and the backlog grows without bound.
+        if let Some(last_round_timestamp) = self.last_reserved_round_timestamp
             && commit_timestamp - last_round_timestamp
                 < epoch_store
                     .protocol_config()
@@ -1059,6 +1067,7 @@ impl RandomnessManager {
             .checked_add(1)
             .expect("RandomnessRound should not overflow");
 
+        self.last_reserved_round_timestamp = Some(commit_timestamp);
         output.reserve_next_randomness_round(self.next_randomness_round, commit_timestamp);
 
         Ok(Some(randomness_round))
