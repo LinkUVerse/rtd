@@ -1344,6 +1344,22 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             .notify_checkpoint()
             .expect("failed to notify checkpoint service");
 
+        {
+            // One-line probe: randomness rounds can only complete if a commit actually carries one
+            // and a manager exists to advance it. Both are invisible from the outside, so report the
+            // pair periodically instead of guessing from the frozen backlog.
+            static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            use std::sync::atomic::Ordering;
+            if PROBE.fetch_add(1, Ordering::Relaxed) % 200 == 0 {
+                info!(
+                    commit_index = commit_info.consensus_commit_ref.index,
+                    has_randomness_round = state.randomness_round.is_some(),
+                    ?state.randomness_round,
+                    has_randomness_manager = randomness_manager.is_some(),
+                    "Randomness round probe"
+                );
+            }
+        }
         if let Some(randomness_round) = state.randomness_round {
             randomness_manager
                 .as_ref()

@@ -549,7 +549,35 @@ impl RandomnessManager {
             .get(&SINGLETON_KEY)
             .expect("typed_store should not fail")
             .unwrap_or(RandomnessRound(0));
+        // Diagnostics: round progress is persisted only when a quarantined consensus output is
+        // released, so on a chain that never drains it lags far behind what was already generated.
+        // A restart then resumes from a stale round while the completed-round watermark says
+        // otherwise, and the receiver has to walk the whole history again.
+        let persisted_highest_completed = highest_completed_round;
+        // `randomness_next_round` is only persisted when a quarantined consensus output is released,
+        // and on this chain that release almost never happens, so the value freezes far behind the
+        // rounds that were actually generated. `randomness_highest_completed_round` is written as
+        // soon as a round completes, so it is the trustworthy side. Resuming generation from the
+        // stale value makes the generator believe no round was produced while the receiver waits for
+        // the next one, which freezes randomness for the rest of the epoch: every round stays
+        // pending and every randomness-using transaction gets cancelled.
+        if let Some(done) = persisted_highest_completed {
+            let floor = RandomnessRound(done.0 + 1);
+            if rm.next_randomness_round < floor {
+                info!(
+                    stale_next_randomness_round = rm.next_randomness_round.0,
+                    completed_randomness_round = done.0,
+                    corrected_next_randomness_round = floor.0,
+                    "random beacon: raising the generation cursor to the last completed round"
+                );
+                rm.next_randomness_round = floor;
+            }
+        }
         info!(
+            persisted_next_randomness_round = rm.next_randomness_round.0,
+            ?persisted_highest_completed,
+            round_state_inconsistent = persisted_highest_completed
+                .is_some_and(|done| rm.next_randomness_round.0 <= done.0),
             "random beacon: starting from next_randomness_round={}",
             rm.next_randomness_round.0
         );
@@ -689,6 +717,33 @@ impl RandomnessManager {
         self.try_merge_messages(consensus_output, &epoch_store)
             .await?;
         self.try_complete_dkg(consensus_output, round, &epoch_store)?;
+
+        // Diagnostics: DKG lives entirely in memory and, when it does not finish, the only symptom
+        // is that randomness rounds stop completing while checkpoints keep flowing, which is
+        // indistinguishable from "nothing to do". Report the state machine shape periodically so the
+        // phase and the missing confirmations are visible before deciding anything.
+        if round % 200 == 0 {
+            let timeout_round: u64 = epoch_store
+                .protocol_config()
+                .random_beacon_dkg_timeout_round()
+                .into();
+            info!(
+                dkg_round = round,
+                dkg_timeout_round = timeout_round,
+                dkg_past_timeout = round > timeout_round,
+                dkg_completed = self.dkg_output.initialized(),
+                dkg_has_output = self.dkg_output.get().is_some_and(|o| o.is_some()),
+                dkg_is_party = matches!(&*self.role, DkgRole::Party(_)),
+                dkg_processed_messages = self.processed_messages.len(),
+                dkg_pending_merges = self.enqueued_messages.len(),
+                dkg_confirmations = self.confirmations.len(),
+                dkg_expected_participants = self.authority_info.len(),
+                dkg_after_timeout_allowed = epoch_store
+                    .protocol_config()
+                    .allow_dkg_completion_after_timeout(),
+                "Randomness DKG state"
+            );
+        }
 
         // If we ran out of time, mark DKG as failed.
         if !epoch_store
@@ -1057,7 +1112,18 @@ impl RandomnessManager {
         }
 
         if !self.dkg_timeout_reported {
+            let timeout_round: u64 = epoch_store
+                .protocol_config()
+                .random_beacon_dkg_timeout_round()
+                .into();
             error!(
+                dkg_round = round,
+                dkg_timeout_round = timeout_round,
+                dkg_observed_late = round > timeout_round,
+                dkg_completed = self.dkg_output.initialized(),
+                dkg_processed_messages = self.processed_messages.len(),
+                dkg_confirmations = self.confirmations.len(),
+                dkg_expected_participants = self.authority_info.len(),
                 "random beacon: DKG timed out; randomness-using transactions will be canceled unless/until DKG completes"
             );
             epoch_store.metrics.epoch_random_beacon_dkg_failed.set(1);
