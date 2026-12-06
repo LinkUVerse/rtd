@@ -359,6 +359,19 @@ impl ConsensusAdapter {
         tx_consensus_position: Option<oneshot::Sender<RtdResult<Vec<ConsensusPosition>>>>,
         submitter_client_addr: Option<IpAddr>,
     ) -> RtdResult<JoinHandle<()>> {
+        // Keep the crash-recovery tail bounded by throttling *user* traffic only. Pausing here
+        // rather than gating consensus commits is essential: checkpoint signatures and randomness
+        // are sequenced through consensus, so blocking commits would stall certification and
+        // execution, which is exactly what has to keep moving for the backlog to drain.
+        if epoch_store.consensus_backlog_over_limit()
+            && transactions.iter().any(|tx| tx.is_user_transaction())
+        {
+            return Err(RtdErrorKind::FailedToSubmitToConsensus(
+                "consensus-backlog-over-limit: user transactions are paused until checkpoint execution catches up"
+                    .to_string(),
+            )
+            .into());
+        }
         if transactions.len() > 1 {
             // Soft bundles must contain only UserTransactionV2 transactions.
             for transaction in transactions {

@@ -122,17 +122,25 @@ use crate::epoch::randomness::{
 };
 use crate::epoch::reconfiguration::ReconfigState;
 use crate::execution_cache::ObjectCacheRead;
+use crate::execution_cache::TransactionCacheRead;
 use crate::execution_cache::cache_types::CacheResult;
 use crate::fallback_fetch::do_fallback_lookup;
 use crate::module_cache_metrics::ResolverMetrics;
 use crate::signature_verifier::*;
 use crate::staggered_submission::{SignalConfig, StaggeredSubmission};
 use crate::stake_aggregator::{GenericMultiStakeAggregator, StakeAggregator};
+use consensus_core::CommitIndex;
 use rtd_types::execution::ExecutionTimeObservationChunkKey;
 
 /// The key where the latest consensus index is stored in the database.
 // TODO: Make a single table (e.g., called `variables`) storing all our lonely variables in one place.
 const LAST_CONSENSUS_STATS_ADDR: u64 = 0;
+/// Address of the single row storing the crash-safe consensus durable watermark.
+const CONSENSUS_DURABLE_COMMIT_ADDR: u64 = 0;
+/// Address of the single authoritative recovery manifest row.
+const RECOVERY_MANIFEST_ADDR: u64 = 0;
+/// How many manifests to retain for diagnosis. Purely informational.
+const RECOVERY_MANIFEST_RING_LEN: u64 = 200;
 const RECONFIG_STATE_INDEX: u64 = 0;
 const OVERRIDE_PROTOCOL_UPGRADE_BUFFER_STAKE_INDEX: u64 = 0;
 pub const EPOCH_DB_PREFIX: &str = "epoch_";
@@ -257,6 +265,26 @@ pub struct ExecutionIndices {
     pub transaction_index: u64,
 }
 
+/// Single durable record describing the last executed checkpoint.
+///
+/// The consensus commit index, the handler's checkpoint sequence number and the checkpoint height
+/// used to be three independently persisted watermarks with no reconciliation, so a restart could
+/// resume numbering from a stale record while the checkpoint builder filtered pending checkpoints
+/// by a different one. When the gap between them exceeded what the replay window could re-flush, the
+/// builder saw nothing to build and the chain silently stopped.
+///
+/// Everything needed to resume now lives in this one record, written in the same batch as the
+/// executed-checkpoint watermark, so the three values can never disagree after a restart.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RecoveryManifest {
+    pub epoch: u64,
+    pub checkpoint_seq: CheckpointSequenceNumber,
+    pub checkpoint_height: u64,
+    /// Highest consensus commit whose effects this checkpoint executed.
+    pub commit_index: CommitIndex,
+    pub written_at_ms: u64,
+}
+
 impl Ord for ExecutionIndices {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         (
@@ -329,6 +357,22 @@ pub struct AuthorityPerEpochStore {
     pub(crate) consensus_quarantine: RwLock<ConsensusOutputQuarantine>,
     /// Holds variouis data from consensus_quarantine in a more easily accessible form.
     pub(crate) consensus_output_cache: ConsensusOutputCache,
+
+    /// Consensus commit index the handler resumed from at startup, and the highest commit it has
+    /// handled since. Together they make the size of a recovery replay observable.
+    startup_commit_boundary: std::sync::atomic::AtomicU64,
+    highest_handled_commit: std::sync::atomic::AtomicU64,
+
+    /// Checkpoint sequence and height the current process actually resumed from. The recovery
+    /// manifest and the persisted builder summary can differ by a checkpoint, so the value chosen at
+    /// startup is the only correct reference for the continuity check.
+    recovery_boundary_seq: std::sync::atomic::AtomicU64,
+    recovery_boundary_height: std::sync::atomic::AtomicU64,
+
+    /// Set while the quarantine holds more unexecuted consensus output than the safety bound. Only
+    /// user transactions are paused when this is set: checkpoint signatures and randomness must keep
+    /// flowing through consensus, otherwise certification stalls and execution can never catch up.
+    consensus_backlog_over_limit: std::sync::atomic::AtomicBool,
 
     protocol_config: ProtocolConfig,
 
@@ -480,6 +524,26 @@ pub struct AuthorityEpochTables {
     /// transactions, and accumulated stats of consensus output.
     /// This field is written by a single process (consensus handler).
     last_consensus_stats_v2: DBMap<u64, ExecutionIndicesWithStatsV2>,
+
+    /// Highest consensus commit covered by each built checkpoint, written by the checkpoint builder
+    /// in the same batch as the checkpoint summary. Used at startup to resume consensus replay at
+    /// the last executed checkpoint instead of replaying commits that were already executed.
+    checkpoint_commit_index: DBMap<CheckpointSequenceNumber, CommitIndex>,
+
+    /// Authoritative recovery manifest. Single row, overwritten in place, written atomically with
+    /// the executed-checkpoint watermark.
+    recovery_manifest_head: DBMap<u64, RecoveryManifest>,
+
+    /// Last few manifests kept for diagnosis and for continuity checks. Never used for recovery
+    /// decisions; the head row is authoritative.
+    recovery_manifest_ring: DBMap<CheckpointSequenceNumber, RecoveryManifest>,
+
+    /// Highest consensus commit whose effects are covered by the highest executed checkpoint,
+    /// written in the same batch as the executed-checkpoint watermark. Read at startup to skip
+    /// replaying commits that are already durable. This is a recovery-speed watermark only; it
+    /// must never gate live consensus, because checkpoint certification itself needs consensus to
+    /// keep producing commits.
+    consensus_durable_commit: DBMap<u64, CommitIndex>,
 
     /// This table contains current reconfiguration state for validator for current epoch
     reconfig_state: DBMap<u64, ReconfigState>,
@@ -656,6 +720,22 @@ impl AuthorityEpochTables {
             ),
             (
                 "last_consensus_stats_v2".to_string(),
+                ThConfig::new(8, 1, KeyType::uniform(1)),
+            ),
+            (
+                "consensus_durable_commit".to_string(),
+                ThConfig::new(8, 1, KeyType::uniform(1)),
+            ),
+            (
+                "checkpoint_commit_index".to_string(),
+                ThConfig::new(8, 1, KeyType::uniform(1)),
+            ),
+            (
+                "recovery_manifest_head".to_string(),
+                ThConfig::new(8, 1, KeyType::uniform(1)),
+            ),
+            (
+                "recovery_manifest_ring".to_string(),
                 ThConfig::new(8, 1, KeyType::uniform(1)),
             ),
             (
@@ -1052,6 +1132,11 @@ impl AuthorityPerEpochStore {
             protocol_config,
             tables,
             consensus_output_cache,
+            startup_commit_boundary: std::sync::atomic::AtomicU64::new(0),
+            highest_handled_commit: std::sync::atomic::AtomicU64::new(0),
+            recovery_boundary_seq: std::sync::atomic::AtomicU64::new(0),
+            recovery_boundary_height: std::sync::atomic::AtomicU64::new(0),
+            consensus_backlog_over_limit: std::sync::atomic::AtomicBool::new(false),
             consensus_quarantine: RwLock::new(ConsensusOutputQuarantine::new(
                 highest_executed_checkpoint,
                 metrics.clone(),
@@ -2080,10 +2165,157 @@ impl AuthorityPerEpochStore {
             self.consensus_quarantine.read().is_empty(),
             "get_last_consensus_stats should only be called at startup"
         );
-        Ok(self
+        let mut stats = self
             .tables()
             .get_last_consensus_stats()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+
+        // The recovery manifest is the single source of truth for how a restart resumes. It carries
+        // the executed checkpoint's sequence, height and covered consensus commit, all written in
+        // the same batch, so they can never drift apart. The legacy watermarks in
+        // `last_consensus_stats` are kept only for the case of a database that predates the
+        // manifest.
+        let prior_commits = u64::from(
+            self.protocol_config()
+                .consensus_num_requested_prior_commits_at_startup(),
+        );
+
+        if let Some(manifest) = self.recovery_manifest_head()? {
+            let persisted = self.last_persisted_checkpoint_builder_summary()?;
+            let persisted_seq = persisted.as_ref().map(|p| p.summary.sequence_number);
+
+            // The manifest and the persisted builder summary are both durable, so recovery may use
+            // whichever is further along. The manifest can legitimately lag by a checkpoint when
+            // the summary was persisted by an earlier batch, but it must never be *ahead* of what
+            // has executed, and an equal sequence must agree on height.
+            if let Some(persisted_seq) = persisted_seq {
+                if manifest.checkpoint_seq > persisted_seq {
+                    return Err(RtdErrorKind::GenericAuthorityError {
+                        error: format!(
+                            "recovery-manifest-ahead: manifest says checkpoint {} but only {} has executed",
+                            manifest.checkpoint_seq, persisted_seq
+                        ),
+                    }
+                    .into());
+                }
+                if manifest.checkpoint_seq == persisted_seq {
+                    let persisted_height = persisted.as_ref().and_then(|p| p.checkpoint_height);
+                    if persisted_height.is_some_and(|h| h != manifest.checkpoint_height) {
+                        return Err(RtdErrorKind::GenericAuthorityError {
+                            error: format!(
+                                "recovery-manifest-mismatch: checkpoint {} has height {} in the manifest but {} in the persisted summary",
+                                manifest.checkpoint_seq,
+                                manifest.checkpoint_height,
+                                persisted_height.unwrap_or_default()
+                            ),
+                        }
+                        .into());
+                    }
+                }
+            }
+
+            // Prefer the more advanced durable boundary.
+            let (rec_seq, rec_height, rec_commit) =
+                if persisted_seq.is_some_and(|p| p > manifest.checkpoint_seq) {
+                    let persisted = persisted.expect("checked above");
+                    let seq = persisted.summary.sequence_number;
+                    let commit = self.checkpoint_commit_index(seq)?.unwrap_or(manifest.commit_index);
+                    warn!(
+                        manifest_checkpoint_seq = manifest.checkpoint_seq,
+                        persisted_checkpoint_seq = seq,
+                        "Recovery manifest lags the persisted checkpoint; using the persisted boundary"
+                    );
+                    (seq, persisted.checkpoint_height.unwrap_or(manifest.checkpoint_height), commit)
+                } else {
+                    (
+                        manifest.checkpoint_seq,
+                        manifest.checkpoint_height,
+                        manifest.commit_index,
+                    )
+                };
+
+            let resuming_after = u64::from(rec_commit);
+            stats.checkpoint_seq = rec_seq;
+            stats.height = rec_height;
+            // `last_processed_subdag_index()` reports the watermark + 1 and the manager replays from
+            // `watermark - prior_commits`, so this sum makes the first replayed commit exactly the
+            // first *unexecuted* one. Skipping a single unexecuted commit leaves a hole in the
+            // replayed effects, which changes every downstream transaction digest: randomness rounds
+            // then wait forever on effects that can never appear.
+            stats.index.sub_dag_index = resuming_after.saturating_add(prior_commits);
+            // Replayed commits carry older timestamps; a stale future value would suppress their
+            // flushes and the reconstruction would produce nothing.
+            stats.last_checkpoint_flush_timestamp = 0;
+            info!(
+                manifest_epoch = manifest.epoch,
+                recovery_checkpoint_seq = rec_seq,
+                recovery_checkpoint_height = rec_height,
+                recovery_commit_index = rec_commit,
+                resume_replay_after = resuming_after,
+                "Recovering from the last executed checkpoint manifest"
+            );
+        } else if let Some(persisted) = self.last_persisted_checkpoint_builder_summary()? {
+            // Legacy path for databases created before the manifest existed: derive the same three
+            // values from the persisted builder summary and the commit mapping.
+            let persisted_seq = persisted.summary.sequence_number;
+            let persisted_height = persisted.checkpoint_height;
+            if stats.checkpoint_seq != persisted_seq
+                || persisted_height.is_some_and(|h| stats.height != h)
+            {
+                info!(
+                    issued_checkpoint_seq = stats.checkpoint_seq,
+                    persisted_checkpoint_seq = persisted_seq,
+                    issued_height = stats.height,
+                    ?persisted_height,
+                    "No recovery manifest; aligning watermarks to the last persisted checkpoint"
+                );
+                stats.checkpoint_seq = persisted_seq;
+                if let Some(persisted_height) = persisted_height {
+                    stats.height = persisted_height;
+                }
+                stats.last_checkpoint_flush_timestamp = 0;
+            }
+            if let Some(commit_index) = self.checkpoint_commit_index(persisted_seq)? {
+                let resuming_at = u64::from(commit_index).saturating_add(prior_commits);
+                if resuming_at > stats.index.sub_dag_index {
+                    info!(
+                        persisted_checkpoint_seq = persisted_seq,
+                        executed_commit_index = commit_index,
+                        "No recovery manifest; resuming replay after the last executed checkpoint"
+                    );
+                    stats.index.sub_dag_index = resuming_at;
+                }
+            }
+        }
+
+        self.startup_commit_boundary.store(
+            stats.index.sub_dag_index,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.recovery_boundary_seq.store(
+            stats.checkpoint_seq,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.recovery_boundary_height.store(
+            stats.height,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
+        // Commits at or below the durable watermark were already executed before the restart, so
+        // replaying them would rebuild state that is already persisted. Raising the watermark here
+        // is what keeps restart recovery proportional to what was in flight rather than to the
+        // whole epoch. Everything above it is still replayed from the consensus store.
+        if let Some(durable_commit) = self.consensus_durable_commit()?
+            && u64::from(durable_commit) > stats.index.sub_dag_index
+        {
+            info!(
+                persisted_commit = stats.index.sub_dag_index,
+                durable_commit,
+                "Raising consensus replay watermark to the last commit covered by an executed checkpoint"
+            );
+            stats.index.sub_dag_index = u64::from(durable_commit);
+        }
+        Ok(stats)
     }
 
     /// Returns future containing the state accumulator for the given epoch
@@ -2140,8 +2372,52 @@ impl AuthorityPerEpochStore {
         let seq = *checkpoint.sequence_number();
 
         let mut quarantine = self.consensus_quarantine.write();
-        quarantine.update_highest_executed_checkpoint(seq, self, &mut batch)?;
+        let executed_height =
+            quarantine.update_highest_executed_checkpoint(seq, self, &mut batch)?;
+        if let Some(durable_commit) = quarantine.take_pending_durable_commit() {
+            // Same batch as the executed-checkpoint watermark: the durable consensus cursor can
+            // never end up ahead of what has actually been executed.
+            self.record_durable_consensus_commit(&mut batch, durable_commit)?;
+        }
+        // The builder summary for this checkpoint may already have been persisted by an earlier
+        // execution batch (it is popped from memory as soon as its watermark allows), so fall back
+        // to the table instead of silently skipping the manifest.
+        let executed_height = match executed_height {
+            Some(height) => Some(height),
+            None => self
+                .tables()
+                .builder_checkpoint_summary_v2
+                .get(&seq)?
+                .and_then(|s| s.checkpoint_height),
+        };
+        if let Some(summary) = executed_height {
+            self.record_executed_checkpoint_watermarks(&mut batch, seq, summary)?;
+            // The recovery manifest is the single record a restart trusts. It is written here, in
+            // the executed-checkpoint batch, so it can never describe a checkpoint that has not
+            // actually executed, and the three watermarks it carries cannot disagree.
+            if let Some(commit_index) = self.checkpoint_commit_index(seq)? {
+                self.record_recovery_manifest(
+                    &mut batch,
+                    RecoveryManifest {
+                        epoch: self.epoch(),
+                        checkpoint_seq: seq,
+                        checkpoint_height: summary,
+                        commit_index,
+                        written_at_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or_default(),
+                    },
+                )?;
+            }
+        }
         batch.write()?;
+
+        // Only after the batch is durable: the sidecar must never describe a state that the
+        // authoritative rows have not committed yet.
+        if let Ok(Some(manifest)) = self.recovery_manifest_head() {
+            self.write_manifest_sidecar(&manifest);
+        }
 
         for digest in digests {
             self.signed_effects_digests_cache.remove(digest);
@@ -3183,7 +3459,7 @@ impl AuthorityPerEpochStore {
         Some(VerifiedSequencedConsensusTransaction(transaction))
     }
 
-    fn db_batch(&self) -> DBBatch {
+    pub(crate) fn db_batch(&self) -> DBBatch {
         self.tables().last_consensus_stats_v2.batch()
     }
 
@@ -3313,6 +3589,253 @@ impl AuthorityPerEpochStore {
         reconfig_state.is_reject_user_certs()
     }
 
+    /// Records the highest consensus commit whose effects are covered by the executed checkpoint
+    /// watermark. The caller must include this write in the same batch as the watermark itself,
+    /// so a SIGKILL can never leave the durable commit ahead of executed state.
+    pub(crate) fn record_durable_consensus_commit(
+        &self,
+        batch: &mut DBBatch,
+        commit_index: CommitIndex,
+    ) -> RtdResult<()> {
+        batch.insert_batch(
+            &self.tables().consensus_durable_commit,
+            [(CONSENSUS_DURABLE_COMMIT_ADDR, &commit_index)],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the consensus watermark (`height` + `checkpoint_seq`) that the handler must resume
+    /// from, in the same batch as the executed-checkpoint watermark.
+    ///
+    /// Historically this row advanced only when a quarantined output happened to be released, which
+    /// requires the checkpoint queue to be empty. Whenever that release is delayed, the row lags far
+    /// behind the checkpoints that were actually built, and a restart resumes numbering the commit
+    /// height from the stale value. The checkpoint builder then filters every rebuilt pending
+    /// checkpoint by a much higher watermark and produces nothing, while the aggregator waits for a
+    /// summary that never appears. Writing the pair at execution time keeps both watermarks equal by
+    /// construction, so recovery is a no-op instead of a repair.
+    pub(crate) fn record_executed_checkpoint_watermarks(
+        &self,
+        batch: &mut DBBatch,
+        checkpoint_seq: CheckpointSequenceNumber,
+        checkpoint_height: u64,
+    ) -> RtdResult<()> {
+        let tables = self.tables();
+        let mut stats = tables
+            .get_last_consensus_stats()?
+            .unwrap_or_default();
+        stats.checkpoint_seq = checkpoint_seq;
+        stats.height = checkpoint_height;
+        batch.insert_batch(
+            &tables.last_consensus_stats_v2,
+            [(LAST_CONSENSUS_STATS_ADDR, &stats)],
+        )?;
+        Ok(())
+    }
+
+    /// Upper bound on quarantined (built but not executed) consensus output. Beyond this, a crash
+    /// would have to replay an unbounded tail, so user transactions are paused instead. System
+    /// transactions are never paused: certification travels through consensus.
+    const CONSENSUS_BACKLOG_LIMIT: usize = 20_000;
+    const CONSENSUS_BACKLOG_RESUME: usize = 10_000;
+
+    /// Updates the backlog gate with hysteresis. Called on every push into the quarantine.
+    pub(crate) fn update_consensus_backlog(&self, queued_outputs: usize) {
+        use std::sync::atomic::Ordering;
+        let over = self.consensus_backlog_over_limit.load(Ordering::Relaxed);
+        if !over && queued_outputs > Self::CONSENSUS_BACKLOG_LIMIT {
+            self.consensus_backlog_over_limit.store(true, Ordering::Relaxed);
+            warn!(
+                queued_outputs,
+                limit = Self::CONSENSUS_BACKLOG_LIMIT,
+                "Consensus backlog over the safety bound; pausing user transaction admission"
+            );
+        } else if over && queued_outputs < Self::CONSENSUS_BACKLOG_RESUME {
+            self.consensus_backlog_over_limit.store(false, Ordering::Relaxed);
+            info!(
+                queued_outputs,
+                resume_below = Self::CONSENSUS_BACKLOG_RESUME,
+                "Consensus backlog back under the safety bound; resuming user transaction admission"
+            );
+        }
+    }
+
+    /// True while user transactions should be rejected so that the recovery tail stays bounded.
+    pub(crate) fn consensus_backlog_over_limit(&self) -> bool {
+        self.consensus_backlog_over_limit
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Checkpoint boundary this process resumed from, as actually chosen at startup.
+    pub(crate) fn recovery_boundary(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.recovery_boundary_seq.load(Ordering::Relaxed),
+            self.recovery_boundary_height.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Publishes the commit the handler has handled, so the size of a recovery replay is observable.
+    pub(crate) fn record_handled_commit(&self, commit_index: u64) {
+        use std::sync::atomic::Ordering;
+        self.highest_handled_commit
+            .fetch_max(commit_index, Ordering::Relaxed);
+    }
+
+    /// Number of commits replayed since this process started, i.e. the size of the recovery window.
+    pub(crate) fn replayed_commit_count(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        self.highest_handled_commit
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.startup_commit_boundary.load(Ordering::Relaxed))
+    }
+
+    /// Recovery manifest of the last executed checkpoint. This is the single thing a restart reads
+    /// to decide where replay resumes and how checkpoints are numbered.
+    pub(crate) fn recovery_manifest_head(&self) -> RtdResult<Option<RecoveryManifest>> {
+        Ok(self
+            .tables()
+            .recovery_manifest_head
+            .get(&RECOVERY_MANIFEST_ADDR)?)
+    }
+
+    /// Writes the recovery manifest for an executed checkpoint, in the caller's batch so it can
+    /// never land ahead of the executed-checkpoint watermark. Keeps a bounded ring for diagnosis.
+    pub(crate) fn record_recovery_manifest(
+        &self,
+        batch: &mut DBBatch,
+        manifest: RecoveryManifest,
+    ) -> RtdResult<()> {
+        batch.insert_batch(
+            &self.tables().recovery_manifest_head,
+            [(RECOVERY_MANIFEST_ADDR, &manifest)],
+        )?;
+        batch.insert_batch(
+            &self.tables().recovery_manifest_ring,
+            [(manifest.checkpoint_seq, &manifest)],
+        )?;
+        // Keep the ring bounded. Each execution prunes at most a couple of rows, and the ring only
+        // exists so an operator can see the last few transitions after an incident.
+        let first_to_drop = manifest.checkpoint_seq.saturating_sub(RECOVERY_MANIFEST_RING_LEN);
+        if manifest.checkpoint_seq > RECOVERY_MANIFEST_RING_LEN {
+            batch.delete_batch(&self.tables().recovery_manifest_ring, [first_to_drop])?;
+        }
+        Ok(())
+    }
+
+    /// Publishes the manifest as a small JSON sidecar next to the epoch database.
+    ///
+    /// Archive roles run as separate processes and cannot open the consensus/authority RocksDB, but
+    /// they do need to know where execution stands so their catch-up starts from a sane point
+    /// instead of scanning the whole bucket. The sidecar is a *hint only*: recovery decisions still
+    /// read the authoritative row, and a stale or missing sidecar is harmless.
+    pub(crate) fn write_manifest_sidecar(&self, manifest: &RecoveryManifest) {
+        let path = self.parent_path.join("recovery_manifest.json");
+        let tmp = self.parent_path.join("recovery_manifest.json.tmp");
+        let Ok(body) = serde_json::to_vec(manifest) else {
+            warn!("failed to serialize recovery manifest sidecar");
+            return;
+        };
+        if let Err(e) = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path)) {
+            warn!(?e, "failed to write recovery manifest sidecar");
+        }
+    }
+
+    /// Prepares the derived state that replay depends on, right before consensus starts.
+    ///
+    /// Two tables matter here and they need opposite treatment:
+    ///
+    /// * `next_shared_object_versions_v2` is the assignment frontier. It is only persisted when a
+    ///   quarantined output is released, so after a crash it lags the executed state. Executing with
+    ///   a lagging frontier hands transactions versions that were already consumed, and execution
+    ///   panics on a dependency version that never existed. Dropping it is safe, because
+    ///   initialization falls back to each object's *current* version, so assignments resume exactly
+    ///   where execution stopped.
+    ///
+    /// * `transaction_key_to_digest` records which transaction a randomness round or an accumulator
+    ///   settlement became. An entry is only trustworthy if that transaction actually executed: a
+    ///   submission that was derived but lost in the crash leaves an entry pointing at a digest
+    ///   nobody will ever submit or execute again, and both the randomness receiver and the
+    ///   settlement scheduler then wait on it forever. Execution stops, the checkpoint builder waits
+    ///   for roots that never execute, and the chain freezes. So keep the entries whose effects
+    ///   exist and drop the rest, which lets those system transactions be re-derived and re-submitted.
+    pub(crate) fn prepare_derived_replay_state(
+        &self,
+        cache_reader: &dyn TransactionCacheRead,
+    ) -> RtdResult<()> {
+        let mut batch = self.db_batch();
+        let tables = self.tables();
+
+        let versions_to_drop = tables
+            .next_shared_object_versions_v2
+            .safe_iter()
+            .map(|item| item.map(|(key, _)| key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let dropped_versions = versions_to_drop.len();
+        if !versions_to_drop.is_empty() {
+            batch.delete_batch(&tables.next_shared_object_versions_v2, versions_to_drop)?;
+        }
+
+        let mut stale_keys = Vec::new();
+        let mut kept_keys = 0usize;
+        for item in tables.transaction_key_to_digest.safe_iter() {
+            let (key, digest) = item?;
+            if cache_reader.get_executed_effects(&digest).is_some() {
+                kept_keys += 1;
+            } else {
+                stale_keys.push(key);
+            }
+        }
+        let dropped_keys = stale_keys.len();
+        if !stale_keys.is_empty() {
+            batch.delete_batch(&tables.transaction_key_to_digest, stale_keys)?;
+        }
+        batch.write()?;
+
+        info!(
+            dropped_shared_object_versions = dropped_versions,
+            kept_executed_system_tx_keys = kept_keys,
+            dropped_unexecuted_system_tx_keys = dropped_keys,
+            "Prepared derived replay state: versions re-based on current objects, unexecuted system transactions will be re-derived"
+        );
+        Ok(())
+    }
+
+    /// Records the consensus commit that a built checkpoint covers. The builder writes this in the
+    /// same batch as the checkpoint summary, so the mapping is durable exactly when the checkpoint
+    /// is, and a restart can resume replay right after the last executed checkpoint.
+    pub(crate) fn record_checkpoint_commit_index(
+        &self,
+        batch: &mut DBBatch,
+        checkpoint_seq: CheckpointSequenceNumber,
+        commit_index: CommitIndex,
+    ) -> RtdResult<()> {
+        batch.insert_batch(
+            &self.tables().checkpoint_commit_index,
+            [(checkpoint_seq, &commit_index)],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_commit_index(
+        &self,
+        checkpoint_seq: CheckpointSequenceNumber,
+    ) -> RtdResult<Option<CommitIndex>> {
+        Ok(self
+            .tables()
+            .checkpoint_commit_index
+            .get(&checkpoint_seq)?)
+    }
+
+    /// Crash-safe consensus durable watermark. Commits at or below this index have their effects
+    /// persisted by an executed checkpoint, so they never need to be replayed after a restart.
+    pub(crate) fn consensus_durable_commit(&self) -> RtdResult<Option<CommitIndex>> {
+        Ok(self
+            .tables()
+            .consensus_durable_commit
+            .get(&CONSENSUS_DURABLE_COMMIT_ADDR)?)
+    }
+
     pub(crate) fn write_pending_checkpoint(
         &self,
         output: &mut ConsensusCommitOutput,
@@ -3331,6 +3854,20 @@ impl AuthorityPerEpochStore {
         );
 
         output.insert_pending_checkpoint(checkpoint.clone());
+    }
+
+    /// Lowest height still waiting to be turned into a checkpoint, ignoring any filter.
+    pub fn min_pending_checkpoint_height(&self) -> Option<CheckpointHeight> {
+        self.consensus_quarantine
+            .read()
+            .min_pending_checkpoint_height()
+    }
+
+    /// Highest height still waiting to be turned into a checkpoint, ignoring any filter.
+    pub fn max_pending_checkpoint_height(&self) -> Option<CheckpointHeight> {
+        self.consensus_quarantine
+            .read()
+            .max_pending_checkpoint_height()
     }
 
     pub fn get_pending_checkpoints(

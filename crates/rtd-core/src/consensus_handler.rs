@@ -176,6 +176,13 @@ impl ConsensusHandlerInitializer {
     }
 
     pub(crate) fn new_consensus_handler(&self) -> ConsensusHandler<CheckpointService> {
+        // Must run after recovery decided the boundary and before any commit is handled: it re-bases
+        // shared-object version assignment on the current objects and drops transaction-key entries
+        // whose transaction never executed, so replay neither collides with consumed versions nor
+        // waits on digests that will never be submitted again.
+        self.epoch_store
+            .prepare_derived_replay_state(self.state.get_transaction_cache_reader().as_ref())
+            .expect("failed to prepare derived replay state");
         let new_epoch_start_state = self.epoch_store.epoch_start_state();
         let consensus_committee = new_epoch_start_state.get_consensus_committee();
 
@@ -525,6 +532,13 @@ pub(crate) struct CheckpointQueue {
     height: u64,
     pending_tx_count: usize,
     current_checkpoint_seq: CheckpointSequenceNumber,
+    /// Height of the checkpoint that was executed before this process started. Checkpoint heights
+    /// are assigned sequentially, so every height at or below this value was already processed and
+    /// its accumulator settlement already executed. Replay regenerates those chunks, and
+    /// re-emitting their settlements re-executes the accumulator against a newer object version,
+    /// which trips the object-version assertion in the execution cache and leaves the settlement
+    /// effects missing for the checkpoint builder.
+    executed_height_floor: u64,
     max_tx: usize,
     min_checkpoint_interval_ms: u64,
     execution_scheduler_sender: ExecutionSchedulerSender,
@@ -545,6 +559,7 @@ impl CheckpointQueue {
             height: checkpoint_height,
             pending_tx_count: 0,
             current_checkpoint_seq: next_checkpoint_seq,
+            executed_height_floor: checkpoint_height,
             max_tx,
             min_checkpoint_interval_ms,
             execution_scheduler_sender,
@@ -566,6 +581,7 @@ impl CheckpointQueue {
             height: checkpoint_height,
             pending_tx_count: 0,
             current_checkpoint_seq: next_checkpoint_seq,
+            executed_height_floor: checkpoint_height,
             max_tx,
             min_checkpoint_interval_ms,
             execution_scheduler_sender: ExecutionSchedulerSender::new_for_testing(sender),
@@ -587,10 +603,17 @@ impl CheckpointQueue {
             height: checkpoint_height,
             pending_tx_count: 0,
             current_checkpoint_seq: next_checkpoint_seq,
+            executed_height_floor: checkpoint_height,
             max_tx,
             min_checkpoint_interval_ms,
             execution_scheduler_sender: ExecutionSchedulerSender::new_for_testing(sender),
         }
+    }
+
+    /// Settlements for heights at or below the startup floor were already executed before this
+    /// process started, so replaying their chunks must not schedule them again.
+    pub(crate) fn should_emit_settlement(&self, height: u64) -> bool {
+        height > self.executed_height_floor
     }
 
     pub(crate) fn last_built_timestamp(&self) -> CheckpointTimestamp {
@@ -759,6 +782,11 @@ pub struct ConsensusHandler<C> {
     transaction_deny_config_manager: Arc<TransactionDenyConfigManager>,
 
     checkpoint_queue: Mutex<CheckpointQueue>,
+
+    // Diagnostics: how often a commit carries a randomness chunk. A commit with a randomness
+    // chunk always leaves the checkpoint queue non-empty, so its output cannot be released until
+    // a later commit without randomness drains it. If this ratio is ~100%, the quarantine can
+    // never release output and every restart replays the whole epoch.
 }
 
 const PROCESSED_CACHE_CAP: usize = 1024 * 1024;
@@ -810,14 +838,21 @@ impl<C> ConsensusHandler<C> {
     ) -> Self {
         assert_supported_protocol_config(epoch_store.protocol_config());
 
-        // Recover last_consensus_stats so it is consistent across validators.
+        // Recover last_consensus_stats so it is consistent across validators. This reads the
+        // recovery manifest, which is the only record a restart trusts.
         let mut last_consensus_stats = epoch_store
             .get_last_consensus_stats()
             .expect("Should be able to read last consensus index");
         // stats is empty at the beginning of epoch.
         if !last_consensus_stats.stats.is_initialized() {
             last_consensus_stats.stats = ConsensusStats::new(committee.size());
-            last_consensus_stats.checkpoint_seq = epoch_store.previous_epoch_last_checkpoint();
+            // Only fall back to the previous epoch's last checkpoint when nothing else has claimed
+            // the sequence. Overwriting it unconditionally would clobber the sequence recovered from
+            // the recovery manifest, and the handler would then re-issue numbers far below the
+            // builder's watermark, which the builder filters away entirely.
+            if last_consensus_stats.checkpoint_seq == 0 {
+                last_consensus_stats.checkpoint_seq = epoch_store.previous_epoch_last_checkpoint();
+            }
         }
         let max_tx = epoch_store
             .protocol_config()
@@ -1675,7 +1710,9 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                     .map(|chunk| {
                         let height = queue.next_height();
                         let schedulables: Vec<_> = chunk.to_vec();
-                        let settlement = if accumulators_enabled {
+                        let settlement = if accumulators_enabled
+                            && queue.should_emit_settlement(height)
+                        {
                             Some(Schedulable::AccumulatorSettlement(epoch, height))
                         } else {
                             None
@@ -1755,6 +1792,9 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 ),
         );
 
+        self.epoch_store
+            .record_handled_commit(commit_info.consensus_commit_ref.index as u64);
+
         let commit_height = chunked_randomness_schedulables
             .last()
             .or(chunked_schedulables.last())
@@ -1797,6 +1837,11 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             last.details.last_of_epoch = true;
         }
 
+        // A commit may only be released once every root it produced has been turned into a
+        // pending checkpoint. Randomness chunks enqueued above belong to the *next* checkpoint,
+        // so the queue is legitimately non-empty here and this output stays in quarantine. That
+        // is conservative by design: releasing early makes a restart rebuild the same checkpoint
+        // with a different digest.
         let queue_drained = checkpoint_queue.is_empty();
         drop(checkpoint_queue);
 
@@ -2882,20 +2927,21 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                         | ConsensusTransactionKind::UpdateTransactionDenyConfig(_) => {
                             // Deterministic drop: the reconfig state is derived from prior
                             // commits, so all validators ignore this transaction. Record a
-                            // terminal status for user transactions so status waiters are
+                            // terminal status for every transaction so status waiters are
                             // not leaked — no consensus-processed signal will ever come for
                             // them, and epoch termination (the only other backstop) can
                             // itself stall when reconfiguration is stuck.
+                            status_updates.push((position, ConsensusTxStatus::Dropped));
                             if parsed.transaction.is_user_transaction() {
-                                status_updates.push((position, ConsensusTxStatus::Dropped));
                                 num_dropped_user_transactions[author] += 1;
                                 self.metrics
                                     .consensus_handler_dropped_transactions
                                     .with_label_values(&["end_of_epoch"])
                                     .inc();
                             }
-                            debug!(
-                                "Ignoring consensus transaction {:?} because of end of epoch",
+                            warn!(
+                                ?initial_reconfig_state,
+                                "Dropping consensus transaction at end of epoch: {:?}",
                                 parsed.transaction.key()
                             );
                             continue;

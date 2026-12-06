@@ -20,7 +20,7 @@ use crate::execution_cache::TransactionCacheRead;
 
 use crate::global_state_hasher::GlobalStateHasher;
 use crate::stake_aggregator::{InsertResult, MultiStakeAggregator};
-use consensus_core::CommitRef;
+use consensus_core::{CommitIndex, CommitRef};
 use diffy::create_patch;
 use itertools::Itertools;
 use linku_common::ZipDebugEqIteratorExt;
@@ -497,6 +497,36 @@ impl CheckpointStore {
         self.tables
             .locally_computed_checkpoints
             .get(&sequence_number)
+    }
+
+    /// Drops locally computed checkpoints above `keep_through`.
+    ///
+    /// A checkpoint summary is recorded here as soon as it is built, before certification. Anything
+    /// above the last certified boundary was never agreed by the network, and after a restart replay
+    /// may legitimately produce different contents for it (different commit boundaries or a
+    /// different clock version). Keeping the stale summary makes the builder abort with
+    /// "previously built with a different result", which is a fork alarm for a checkpoint nobody
+    /// ever certified.
+    pub fn drop_uncertified_checkpoints_above(
+        &self,
+        keep_through: CheckpointSequenceNumber,
+    ) -> RtdResult<usize> {
+        let doomed: Vec<_> = self
+            .tables
+            .locally_computed_checkpoints
+            .safe_iter()
+            .filter_map(|item| match item {
+                Ok((seq, _)) if seq > keep_through => Some(seq),
+                _ => None,
+            })
+            .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let mut batch = self.tables.locally_computed_checkpoints.batch();
+        batch.delete_batch(&self.tables.locally_computed_checkpoints, doomed.clone())?;
+        batch.write()?;
+        Ok(doomed.len())
     }
 
     pub fn multi_get_locally_computed_checkpoints(
@@ -1426,6 +1456,10 @@ pub struct CheckpointBuilder {
     send_to_hasher: mpsc::Sender<(CheckpointSequenceNumber, Vec<TransactionEffects>)>,
     output: Box<dyn CheckpointOutput>,
     metrics: Arc<CheckpointMetrics>,
+    /// Set after the replay waiter returns; cleared once the first checkpoint above the recovery
+    /// boundary is built, which is when replay volume and catch-up time are meaningful.
+    recovery_metrics_pending: bool,
+    process_started: Option<std::time::Instant>,
 }
 
 pub struct CheckpointAggregator {
@@ -1479,6 +1513,8 @@ impl CheckpointBuilder {
             notify_aggregator,
             last_built,
             metrics,
+            recovery_metrics_pending: false,
+            process_started: None,
         }
     }
 
@@ -1492,8 +1528,79 @@ impl CheckpointBuilder {
     async fn run(mut self, consensus_replay_waiter: Option<ReplayWaiter>) {
         if let Some(replay_waiter) = consensus_replay_waiter {
             info!("Waiting for consensus commits to replay ...");
+            let replay_started = std::time::Instant::now();
             replay_waiter.wait_for_replay().await;
-            info!("Consensus commits finished replaying");
+            let replay_seconds = replay_started.elapsed().as_secs();
+            self.metrics.replay_seconds.set(replay_seconds as i64);
+            self.metrics
+                .replay_commits
+                .set(self.epoch_store.replayed_commit_count() as i64);
+            info!(
+                replay_seconds,
+                "Consensus commits finished replaying"
+            );
+        }
+        // Continuity self-check. The recovery manifest is written in the executed-checkpoint batch,
+        // so the first pending checkpoint reconstructed by replay must be exactly the next sequence
+        // and must sit above the executed height. A violation means the recovered sequence has a
+        // hole; building would either stall the aggregator forever or fork the chain. Refuse to
+        // start with a greppable reason code instead of freezing silently.
+        {
+            let (boundary_seq, boundary_height) = self.epoch_store.recovery_boundary();
+            // Discard checkpoints built before the crash but never certified: replay may produce
+            // different contents for them, and keeping the stale summary would abort the builder
+            // with a fork alarm for a checkpoint no one ever agreed on.
+            if boundary_seq > 0 {
+                match self
+                    .store
+                    .drop_uncertified_checkpoints_above(boundary_seq)
+                {
+                    Ok(0) => {}
+                    Ok(dropped) => info!(
+                        dropped,
+                        keep_through = boundary_seq,
+                        "Discarded locally computed checkpoints that were never certified"
+                    ),
+                    Err(e) => warn!(?e, "failed to discard uncertified checkpoints"),
+                }
+            }
+            let pending = self.epoch_store.get_pending_checkpoints(None);
+            self.metrics
+                .rebuilt_pending_checkpoints
+                .set(pending.len() as i64);
+            // Pending checkpoints at or below the resumed height are legitimate leftovers from
+            // replaying commits that are already covered; the builder filters them out. Only the
+            // first one that will actually be built must continue the sequence.
+            let first_buildable = pending
+                .iter()
+                .find(|(height, _)| *height > boundary_height);
+            if boundary_seq > 0
+                && let Some((first_height, first)) = first_buildable
+            {
+                let first_seq = first.details.checkpoint_seq;
+                if first_seq != boundary_seq + 1 {
+                    fatal!(
+                        "recovery-sequence-gap: first reconstructed checkpoint is {} but recovery resumed at {}",
+                        first_seq,
+                        boundary_seq
+                    );
+                }
+                if *first_height <= boundary_height {
+                    fatal!(
+                        "recovery-height-behind: first reconstructed checkpoint height {} is not above the resumed height {}",
+                        first_height,
+                        boundary_height
+                    );
+                }
+                info!(
+                    first_pending_seq = first_seq,
+                    first_pending_height = *first_height,
+                    rebuilt = pending.len(),
+                    resumed_checkpoint_seq = boundary_seq,
+                    resumed_checkpoint_height = boundary_height,
+                    "Recovery continuity check passed"
+                );
+            }
         }
         info!("Starting CheckpointBuilder");
         loop {
@@ -1523,13 +1630,14 @@ impl CheckpointBuilder {
         let _scope = monitored_scope("BuildCheckpoints");
 
         // Collect info about the most recently built checkpoint.
-        let last_height = self
+        let last_built_summary = self
             .epoch_store
             .last_built_checkpoint_builder_summary()
-            .expect("epoch should not have ended")
-            .and_then(|s| s.checkpoint_height);
+            .expect("epoch should not have ended");
+        let last_height = last_built_summary.and_then(|s| s.checkpoint_height);
 
-        for (height, pending) in self.epoch_store.get_pending_checkpoints(last_height) {
+        let pending_checkpoints = self.epoch_store.get_pending_checkpoints(last_height);
+        for (height, pending) in pending_checkpoints {
             debug!(checkpoint_commit_height = height, "Making checkpoint");
 
             let seq = self.make_checkpoint(pending).await?;
@@ -1580,13 +1688,24 @@ impl CheckpointBuilder {
         let sequence = *new_checkpoint.0.sequence_number();
         let digest = new_checkpoint.0.digest();
         if sequence <= highest_executed_sequence && poll_count > 1 {
-            debug_fatal!(
-                "resolve_checkpoint_transactions should be instantaneous when executed checkpoint is ahead of checkpoint builder"
+            // After a restart the executor can be ahead of the builder, and resolving the roots of
+            // a checkpoint it already executed may still need more than one poll while consensus
+            // replay catches up. That is a normal startup boundary, not a fatal invariant break:
+            // aborting here turns a recoverable restart into a crash loop.
+            warn!(
+                seq = sequence,
+                highest_executed_sequence,
+                poll_count,
+                "resolve_checkpoint_transactions needed retries although the executed checkpoint is ahead of the builder"
             );
         }
 
-        self.write_checkpoint(details.checkpoint_height, new_checkpoint)
-            .await?;
+        self.write_checkpoint(
+            details.checkpoint_height,
+            details.consensus_commit_ref.index,
+            new_checkpoint,
+        )
+        .await?;
         info!(
             seq = sequence,
             %digest,
@@ -1641,14 +1760,35 @@ impl CheckpointBuilder {
 
             all_root_digests.extend(root_digests.iter().cloned());
 
-            let root_effects = self
-                .effects_store
-                .notify_read_executed_effects(
-                    CHECKPOINT_BUILDER_NOTIFY_READ_TASK_NAME,
-                    &root_digests,
-                )
-                .in_monitored_scope("CheckpointNotifyRead")
-                .await;
+            // This wait is unbounded and used to be completely silent: a checkpoint whose roots
+            // never execute would hang the builder with no log line, no error, and no metric.
+            // Report it periodically while keeping the original wait semantics (the read future is
+            // never cancelled, so no registration is leaked).
+            let root_effects = {
+                let read = self
+                    .effects_store
+                    .notify_read_executed_effects(
+                        CHECKPOINT_BUILDER_NOTIFY_READ_TASK_NAME,
+                        &root_digests,
+                    )
+                    .in_monitored_scope("CheckpointNotifyRead");
+                tokio::pin!(read);
+                let mut report = tokio::time::interval(Duration::from_secs(15));
+                report.tick().await;
+                loop {
+                    tokio::select! {
+                        effects = &mut read => break effects,
+                        _ = report.tick() => {
+                            warn!(
+                                checkpoint_seq = pending.details.checkpoint_seq,
+                                checkpoint_commit_height = pending.details.checkpoint_height,
+                                waiting_for = root_digests.len(),
+                                "Checkpoint builder is still waiting for roots to be executed"
+                            );
+                        }
+                    }
+                }
+            };
             let consensus_commit_prologue =
                 self.extract_consensus_commit_prologue(&root_digests, &root_effects)?;
 
@@ -1813,6 +1953,7 @@ impl CheckpointBuilder {
     async fn write_checkpoint(
         &mut self,
         height: CheckpointHeight,
+        commit_index: CommitIndex,
         new_checkpoint: (CheckpointSummary, CheckpointContents),
     ) -> RtdResult {
         let _scope = monitored_scope("CheckpointBuilder::write_checkpoint");
@@ -1859,6 +2000,30 @@ impl CheckpointBuilder {
         self.metrics
             .last_constructed_checkpoint
             .set(sequence_number as i64);
+        // Sample the recovery cost once forward progress is proven. Sampling when the replay waiter
+        // returns reports 0 while the handler is still draining, which hides the real cost.
+        if self.recovery_metrics_pending {
+            let (boundary_seq, _) = self.epoch_store.recovery_boundary();
+            if sequence_number > boundary_seq {
+                self.metrics
+                    .replay_commits
+                    .set(self.epoch_store.replayed_commit_count() as i64);
+                if let Some(started) = self.process_started {
+                    self.metrics
+                        .recovery_catchup_seconds
+                        .set(started.elapsed().as_secs() as i64);
+                }
+                self.recovery_metrics_pending = false;
+            }
+        }
+        // Distance between what has been built and what has been executed. A steadily growing value
+        // means the builder runs ahead of execution, which is exactly the backlog a crash would have
+        // to replay.
+        if let Ok(Some(executed)) = self.store.get_highest_executed_checkpoint_seq_number() {
+            self.metrics
+                .watermark_lag
+                .set(sequence_number as i64 - executed as i64);
+        }
 
         batch.insert_batch(
             &self.store.tables.checkpoint_content,
@@ -1871,6 +2036,19 @@ impl CheckpointBuilder {
         )?;
 
         batch.write()?;
+
+        // Persist which consensus commit this checkpoint covers, so a restart can resume replay
+        // right after the last executed checkpoint instead of replaying commits whose effects are
+        // already applied.
+        {
+            let mut epoch_batch = self.epoch_store.db_batch();
+            self.epoch_store.record_checkpoint_commit_index(
+                &mut epoch_batch,
+                sequence_number,
+                commit_index,
+            )?;
+            epoch_batch.write()?;
+        }
 
         // Send checkpoint sigs to consensus.
         self.output
@@ -2350,10 +2528,15 @@ async fn wait_for_effects_with_retry(
         {
             Ok(effects) => break effects,
             Err(_) => {
-                debug_fatal!(
-                    "Timeout waiting for transactions to be executed {:?}, retrying...",
+                // A timeout here is a liveness signal, not proof that the
+                // transaction can never execute. Keep the checkpoint builder
+                // alive so it can recover once execution catches up instead of
+                // permanently losing the task to a debug-only panic.
+                tracing::error!(
+                    "Timeout waiting for transactions to be executed {:?}; retrying",
                     tx_key
                 );
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     }
@@ -2420,6 +2603,7 @@ impl CheckpointAggregator {
         let summaries = self.run_inner()?;
         for summary in summaries {
             self.output.certified_checkpoint_created(&summary).await?;
+            self.metrics.checkpoint_certified_total.inc();
         }
         Ok(())
     }
@@ -2449,6 +2633,30 @@ impl CheckpointAggregator {
                     .epoch_store
                     .get_built_checkpoint_summary(next_to_certify)?
                 else {
+                    if !self.pending.is_empty() {
+                        // Signatures are waiting for a checkpoint whose summary does not exist in
+                        // memory or in the store. That is not "waiting for the next checkpoint":
+                        // the sequence has a hole, and certification can never advance on its own.
+                        static LAST_REPORTED: std::sync::Mutex<Option<u64>> =
+                            std::sync::Mutex::new(None);
+                        let should_report = {
+                            let mut last = LAST_REPORTED.lock().unwrap();
+                            if *last == Some(next_to_certify) {
+                                false
+                            } else {
+                                *last = Some(next_to_certify);
+                                true
+                            }
+                        };
+                        if should_report {
+                            warn!(
+                                missing_checkpoint_seq = next_to_certify,
+                                pending_signatures = self.pending.len(),
+                                highest_verified = ?self.store.get_highest_verified_checkpoint()?.map(|c| *c.sequence_number()),
+                                "Checkpoint signature is waiting for a checkpoint summary that does not exist"
+                            );
+                        }
+                    }
                     return Ok(result);
                 };
                 self.current = Some(CheckpointSignatureAggregator {
@@ -3084,27 +3292,50 @@ impl CheckpointService {
             aggregator_task.await.ok();
         });
 
-        // If this times out, the validator may still start up. The worst that can
-        // happen is that we will crash later on instead of immediately. The eventual
-        // crash would occur because we may be missing transactions that are below the
-        // highest_synced_checkpoint watermark, which can cause a crash in
-        // `CheckpointExecutor::extract_randomness_rounds`.
-        let rebuild_timeout = if linku_common::in_antithesis() {
-            // Antithesis can pause nodes and executor threads throughout restart recovery.
-            Duration::from_secs(240)
-        } else {
-            Duration::from_secs(120)
-        };
-        if tokio::time::timeout(rebuild_timeout, async move {
-            tokio::select! {
-                _ = builder_finished_rx => { debug!("CheckpointBuilder finished"); }
-                _ = self.wait_for_rebuilt_checkpoints() => (),
+        // Wait for the checkpoints that were built before the restart to be rebuilt. A fixed
+        // deadline aborts healthy replays whenever the history is large: consensus replay plus
+        // rebuilding N checkpoints cannot fit a constant budget, so the node panics (debug
+        // builds) or starts with transactions below the synced watermark still missing, and the
+        // next start replays the same backlog. That never converges. The rebuild is bounded by
+        // the stored commit history, so wait for it and report progress; a builder that died
+        // closes the channel and ends the wait immediately.
+        let highest_previously_built_seq = self.highest_previously_built_seq;
+        let mut built_seq_rx = self.highest_currently_built_seq_tx.subscribe();
+        let mut highest_currently_built_seq = *built_seq_rx.borrow_and_update();
+        let mut builder_finished_rx = builder_finished_rx;
+        let mut last_progress = std::time::Instant::now();
+        info!(
+            "Waiting for checkpoints to be rebuilt, previously built seq: {highest_previously_built_seq}, currently built seq: {highest_currently_built_seq}"
+        );
+        loop {
+            if highest_currently_built_seq >= highest_previously_built_seq {
+                info!("Checkpoint rebuild complete, seq: {highest_previously_built_seq}");
+                break;
             }
-        })
-        .await
-        .is_err()
-        {
-            debug_fatal!("Timed out waiting for checkpoints to be rebuilt");
+            tokio::select! {
+                _ = &mut builder_finished_rx => {
+                    debug!("CheckpointBuilder finished");
+                    break;
+                }
+                changed = built_seq_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let built = *built_seq_rx.borrow_and_update();
+                    if built != highest_currently_built_seq {
+                        highest_currently_built_seq = built;
+                        last_progress = std::time::Instant::now();
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    info!(
+                        "Still waiting for checkpoints to be rebuilt: previously built {}, currently built {}, {}s without new checkpoints",
+                        highest_previously_built_seq,
+                        highest_currently_built_seq,
+                        last_progress.elapsed().as_secs()
+                    );
+                }
+            }
         }
     }
 }

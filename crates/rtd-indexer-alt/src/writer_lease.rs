@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio::time::interval;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 // PostgreSQL advisory locks are scoped to one database. The fixed pair reserves
@@ -106,12 +106,34 @@ pub async fn acquire(database_url: Url, mut db_args: DbArgs) -> Result<WriterLea
 
         let mut tick = interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut consecutive_failures = 0u32;
         loop {
             tick.tick().await;
-            let current: Session = diesel::sql_query(PING_SQL)
+            let current: Session = match diesel::sql_query(PING_SQL)
                 .get_result(&mut conn)
                 .await
-                .context("Alt writer lock session lost")?;
+            {
+                Ok(current) => {
+                    consecutive_failures = 0;
+                    current
+                }
+                Err(error) => {
+                    consecutive_failures += 1;
+                    // A statement timeout can be a transient PostgreSQL /
+                    // storage stall; it does not necessarily close the lease
+                    // session or release the advisory lock. Keep the session
+                    // alive briefly so a slow database does not force a
+                    // fail-closed process exit on every hiccup.
+                    if consecutive_failures < 5 {
+                        warn!(
+                            consecutive_failures,
+                            "Alt writer lease heartbeat failed; retrying: {error:#}"
+                        );
+                        continue;
+                    }
+                    return Err(error).context("Alt writer lock session lost");
+                }
+            };
             ensure!(
                 current.pid == admission.pid,
                 "Alt writer lock session changed unexpectedly"

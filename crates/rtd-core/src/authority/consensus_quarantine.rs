@@ -140,12 +140,6 @@ impl ConsensusCommitOutput {
         })
     }
 
-    fn pending_checkpoint_exists(&self, index: &CheckpointHeight) -> bool {
-        self.pending_checkpoints
-            .iter()
-            .any(|cp| cp.height() == *index)
-    }
-
     fn get_round(&self) -> Option<u64> {
         self.consensus_commit_stats
             .as_ref()
@@ -503,6 +497,12 @@ pub(crate) struct ConsensusOutputQuarantine {
     // Output from consensus handler
     output_queue: VecDeque<ConsensusCommitOutput>,
 
+    // Heights represented anywhere in `output_queue`. Recovery can accumulate hundreds of
+    // thousands of consensus outputs, while pending checkpoints are sparse. Scanning the whole
+    // queue for every new checkpoint makes replay quadratic and lets the handler fall behind
+    // consensus permanently, so keep the membership information explicitly in memory.
+    pending_checkpoint_heights: BTreeSet<CheckpointHeight>,
+
     // Highest known certified checkpoint sequence number
     highest_executed_checkpoint: CheckpointSequenceNumber,
 
@@ -523,6 +523,15 @@ pub(crate) struct ConsensusOutputQuarantine {
     // Owned object locks acquired post-consensus.
     owned_object_locks: HashMap<ObjectRef, LockDetails>,
 
+    // Highest consensus commit whose effects are covered by the executed checkpoint watermark in
+    // the most recent commit batch. Only promoted to the persisted watermark after that batch is
+    // written, so a SIGKILL can never leave the watermark ahead of the executed state.
+    pending_durable_commit: Option<consensus_core::CommitIndex>,
+
+    // Diagnostics: last queue length at which "nothing can be released" was reported, so a stuck
+    // commit path is visible in logs instead of only through a growing gauge.
+    last_no_release_report_len: usize,
+
     metrics: Arc<EpochMetrics>,
 }
 
@@ -535,12 +544,15 @@ impl ConsensusOutputQuarantine {
             highest_executed_checkpoint,
 
             output_queue: VecDeque::new(),
+            pending_checkpoint_heights: BTreeSet::new(),
             builder_checkpoint_summary: BTreeMap::new(),
             shared_object_next_versions: RefCountedHashMap::new(),
             processed_consensus_messages: RefCountedHashMap::new(),
             congestion_control_randomness_object_debts: RefCountedHashMap::new(),
             congestion_control_object_debts: RefCountedHashMap::new(),
             owned_object_locks: HashMap::new(),
+            pending_durable_commit: None,
+            last_no_release_report_len: 0,
             metrics: authority_metrics,
         }
     }
@@ -549,6 +561,29 @@ impl ConsensusOutputQuarantine {
 // Write methods - all methods in this block insert new data into the quarantine.
 // There are only two sources! ConsensusHandler and CheckpointBuilder.
 impl ConsensusOutputQuarantine {
+    fn push_output_to_queue(&mut self, output: ConsensusCommitOutput) {
+        for checkpoint in &output.pending_checkpoints {
+            let height = checkpoint.height();
+            assert!(
+                self.pending_checkpoint_heights.insert(height),
+                "duplicate pending checkpoint height {height} in consensus quarantine"
+            );
+        }
+        self.output_queue.push_back(output);
+    }
+
+    fn pop_output_from_queue(&mut self) -> Option<ConsensusCommitOutput> {
+        let output = self.output_queue.pop_front()?;
+        for checkpoint in &output.pending_checkpoints {
+            let height = checkpoint.height();
+            assert!(
+                self.pending_checkpoint_heights.remove(&height),
+                "pending checkpoint height {height} missing from consensus quarantine index"
+            );
+        }
+        Some(output)
+    }
+
     // Push all data gathered from a consensus commit into the quarantine.
     pub(crate) fn push_consensus_output(
         &mut self,
@@ -559,11 +594,12 @@ impl ConsensusOutputQuarantine {
         self.insert_congestion_control_debts(&output);
         self.insert_processed_consensus_messages(&output);
         self.insert_owned_object_locks(&output);
-        self.output_queue.push_back(output);
+        self.push_output_to_queue(output);
 
         self.metrics
             .consensus_quarantine_queue_size
             .set(self.output_queue.len() as i64);
+        epoch_store.update_consensus_backlog(self.output_queue.len());
 
         // we may already have observed the certified checkpoint for this round, if state sync is running
         // ahead of consensus, so there may be data to commit right away.
@@ -591,12 +627,77 @@ impl ConsensusOutputQuarantine {
         checkpoint: CheckpointSequenceNumber,
         epoch_store: &AuthorityPerEpochStore,
         batch: &mut DBBatch,
-    ) -> RtdResult {
+    ) -> RtdResult<Option<u64>> {
+        // Read the height from the in-memory builder summary *before* committing: the batch that
+        // persists that summary is only written after this call, so reading the table here would
+        // still be empty and the recovery manifest would silently never be produced.
+        let executed_height = self
+            .builder_checkpoint_summary
+            .get(&checkpoint)
+            .and_then(|summary| summary.checkpoint_height);
         self.highest_executed_checkpoint = checkpoint;
-        self.commit_with_batch(epoch_store, batch)
+        self.commit_with_batch(epoch_store, batch)?;
+
+        // The crash-safe cursor means "this commit's effects are persisted", which is exactly what
+        // execution of the covering checkpoint guarantees. It must NOT be tied to quarantine
+        // release: releasing waits for every root of a commit to be flushed, and a stalled release
+        // would otherwise force every restart to replay the whole epoch. Reading the queue here is
+        // a single reverse walk that stops at the first covered output.
+        if let Some(commit_index) = self.durable_commit_covered_by_executed_checkpoint(epoch_store) {
+            self.pending_durable_commit = Some(
+                self.pending_durable_commit
+                    .map_or(commit_index, |current| current.max(commit_index)),
+            );
+        }
+        Ok(executed_height)
+    }
+    /// Highest consensus commit whose effects are covered by the executed checkpoint watermark.
+    /// Uses the persisted builder summary to translate checkpoint sequence number to the queue's
+    /// checkpoint height; the queue keeps those heights monotonic, so the walk is short.
+    fn durable_commit_covered_by_executed_checkpoint(
+        &self,
+        epoch_store: &AuthorityPerEpochStore,
+    ) -> Option<consensus_core::CommitIndex> {
+        let summary = epoch_store
+            .tables()
+            .builder_checkpoint_summary_v2
+            .get(&self.highest_executed_checkpoint)
+            .ok()??;
+        let executed_height = summary.checkpoint_height?;
+        for output in self.output_queue.iter().rev() {
+            let Some(stats) = output.consensus_commit_stats.as_ref() else {
+                continue;
+            };
+            if stats.height <= executed_height {
+                return consensus_core::CommitIndex::try_from(stats.index.sub_dag_index).ok();
+            }
+        }
+        None
+    }
+
+    /// Hands the pending crash-safe watermark to the caller, which records it only after the
+    /// containing database batch has been written.
+    pub(super) fn take_pending_durable_commit(&mut self) -> Option<consensus_core::CommitIndex> {
+        self.pending_durable_commit.take()
     }
 
     pub(super) fn commit(&mut self, epoch_store: &AuthorityPerEpochStore) -> RtdResult {
+        // `push_consensus_output` calls this after every consensus commit because state sync may
+        // already have supplied an executed checkpoint. In the common case there is no newly
+        // committable builder summary, and `commit_with_batch` would leave the batch empty.
+        // `DBBatch::write` is synchronous, so writing that empty batch would still cost a batch
+        // write for every replayed consensus commit while persisting no state. Only allocate and
+        // write a batch when the builder watermark can actually release quarantined state.
+        let has_committable_builder_summary =
+            self.builder_checkpoint_summary
+                .first_key_value()
+                .is_some_and(|(sequence_number, _)| {
+                    *sequence_number <= self.highest_executed_checkpoint
+                });
+        if !has_committable_builder_summary {
+            return Ok(());
+        }
+
         let mut batch = epoch_store.db_batch();
         self.commit_with_batch(epoch_store, &mut batch)?;
         batch.write()?;
@@ -671,13 +772,36 @@ impl ConsensusOutputQuarantine {
         }
         if let Some(idx) = last_drain_idx {
             for _ in 0..=idx {
-                let output = self.output_queue.pop_front().unwrap();
+                let output = self.pop_output_from_queue().unwrap();
                 self.remove_shared_object_next_versions(&output);
                 self.remove_processed_consensus_messages(&output);
                 self.remove_congestion_control_debts(&output);
                 self.remove_owned_object_locks(&output);
                 output.write_to_batch(epoch_store, batch)?;
             }
+        } else if self.output_queue.len() >= self.last_no_release_report_len + 10_000 {
+            // Nothing can be released even though the queue keeps growing. Report enough state to
+            // tell a height mismatch apart from "no output was ever marked drained".
+            self.last_no_release_report_len = self.output_queue.len();
+            let first_height = self.output_queue.front().and_then(|output| {
+                output
+                    .consensus_commit_stats
+                    .as_ref()
+                    .map(|stats| stats.height)
+            });
+            let drained_in_prefix = self
+                .output_queue
+                .iter()
+                .take(20_000)
+                .filter(|output| output.checkpoint_queue_drained)
+                .count();
+            tracing::warn!(
+                queued = self.output_queue.len(),
+                highest_committed_height,
+                first_height,
+                drained_in_prefix,
+                "Consensus quarantine output is not being released"
+            );
         }
 
         self.metrics
@@ -846,14 +970,26 @@ impl ConsensusOutputQuarantine {
         &self,
         last: Option<CheckpointHeight>,
     ) -> Vec<(CheckpointHeight, PendingCheckpoint)> {
+        // Pending checkpoint heights increase with the queue, so walk from the newest output and
+        // stop at the first output that still holds a height we already built. Recovery can keep
+        // hundreds of thousands of outputs here, and the builder is woken for every consensus
+        // commit; a full scan per wake-up would make checkpoint building quadratic.
         let mut checkpoints = Vec::new();
-        for output in &self.output_queue {
+        for output in self.output_queue.iter().rev() {
             checkpoints.extend(
                 output
                     .get_pending_checkpoints(last)
                     .map(|cp| (cp.height(), cp.clone())),
             );
+            if let Some(last) = last
+                && output
+                    .get_pending_checkpoints(None)
+                    .any(|cp| cp.height() <= last)
+            {
+                break;
+            }
         }
+        checkpoints.reverse();
         if cfg!(debug_assertions) {
             let mut prev = None;
             for (height, _) in &checkpoints {
@@ -866,10 +1002,16 @@ impl ConsensusOutputQuarantine {
         checkpoints
     }
 
+    pub(super) fn min_pending_checkpoint_height(&self) -> Option<CheckpointHeight> {
+        self.pending_checkpoint_heights.first().copied()
+    }
+
+    pub(super) fn max_pending_checkpoint_height(&self) -> Option<CheckpointHeight> {
+        self.pending_checkpoint_heights.last().copied()
+    }
+
     pub(super) fn pending_checkpoint_exists(&self, index: &CheckpointHeight) -> bool {
-        self.output_queue
-            .iter()
-            .any(|output| output.pending_checkpoint_exists(index))
+        self.pending_checkpoint_heights.contains(index)
     }
 
     pub(super) fn get_new_jwks(
