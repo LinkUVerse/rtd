@@ -1,6 +1,9 @@
 // Copyright (c) LinkU Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(msim)]
+
+use rtd_core::authority::framework_injection;
 use rtd_macros::sim_test;
 use rtd_types::RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID;
 use rtd_types::supported_protocol_versions::SupportedProtocolVersions;
@@ -22,6 +25,12 @@ async fn test_create_forwarding_address_registry_object_at_upgrade() {
             }
             config
         });
+
+    // Protocol version 132 runs on an execution version that cannot load the framework of this
+    // binary, so the upgrade installs the framework snapshot of that version.
+    for package in rtd_framework_snapshot::load_bytecode_snapshot(132).unwrap() {
+        framework_injection::set_override(package.id, package.modules().clone());
+    }
 
     let test_cluster = TestClusterBuilder::new()
         .with_protocol_version(130.into())

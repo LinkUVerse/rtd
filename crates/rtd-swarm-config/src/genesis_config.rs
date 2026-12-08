@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use anyhow::Result;
 use fastcrypto::traits::KeyPair;
 use rand::{SeedableRng, rngs::StdRng};
+use serde::{Deserialize, Serialize};
 use rtd_config::genesis::{GenesisCeremonyParameters, TokenAllocation};
 use rtd_config::node::{DEFAULT_COMMISSION_RATE, DEFAULT_VALIDATOR_GAS_PRICE};
 use rtd_config::{Config, local_ip_utils};
@@ -16,7 +17,6 @@ use rtd_types::crypto::{
     PublicKey, RtdKeyPair, generate_proof_of_possession, get_key_pair_from_rng,
 };
 use rtd_types::multiaddr::Multiaddr;
-use serde::{Deserialize, Serialize};
 use tracing::info;
 
 // All information needed to build a NodeConfig for a state sync fullnode.
@@ -225,10 +225,6 @@ pub struct GenesisConfig {
     pub validator_config_info: Option<Vec<ValidatorGenesisConfig>>,
     pub parameters: GenesisCeremonyParameters,
     pub accounts: Vec<AccountConfig>,
-    /// Optional owner of the extra validator Gas and genesis stake allocations.
-    /// The validator identity and the staking pool receiving stake are unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validator_token_recipient: Option<RtdAddress>,
 }
 
 impl Config for GenesisConfig {}
@@ -408,7 +404,6 @@ impl GenesisConfig {
             validator_config_info: Some(validator_config_info),
             parameters,
             accounts: account_configs,
-            validator_token_recipient: None,
         }
     }
 

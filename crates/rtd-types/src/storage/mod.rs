@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod error;
+mod object_filter;
 mod object_store_trait;
 mod read_store;
 mod shared_in_memory_store;
@@ -31,20 +32,38 @@ use itertools::Itertools;
 use move_binary_format::CompiledModule;
 use move_core_types::language_storage::{ModuleId, TypeTag};
 use move_core_types::resolver::SerializedPackage;
+pub use object_filter::DnfFilter;
+pub use object_filter::DynamicFieldFilter;
+pub use object_filter::DynamicFieldPredicate;
+pub use object_filter::FilterLiteral;
+pub use object_filter::NameTypePattern;
+pub use object_filter::OwnedObjectFilter;
+pub use object_filter::StructTypePattern;
 pub use object_store_trait::ObjectStore;
 pub use read_store::BalanceInfo;
 pub use read_store::BalanceIterator;
+pub use read_store::CheckpointIndexes;
 pub use read_store::CoinInfo;
+pub use read_store::DynamicFieldEntry;
 pub use read_store::DynamicFieldIndexInfo;
 pub use read_store::DynamicFieldIteratorItem;
 pub use read_store::DynamicFieldKey;
 pub use read_store::EpochInfo;
+pub use read_store::IndexedPackageVersion;
 pub use read_store::LedgerBitmapBucket;
 pub use read_store::LedgerBitmapBucketIter;
 pub use read_store::LedgerBitmapBucketIterator;
 pub use read_store::LedgerTxSeqDigest;
 pub use read_store::LedgerTxSeqDigestIterator;
+pub use read_store::ObjectByTypeInfo;
+pub use read_store::ObjectByTypeKey;
+pub use read_store::ObjectVersionsIterator;
 pub use read_store::OwnedObjectInfo;
+pub use read_store::OwnedObjectKey;
+pub use read_store::OwnedObjectOwner;
+pub use read_store::PackagePublishKey;
+pub use read_store::PackageVersionsIterator;
+pub use read_store::PackagesByCheckpointIterator;
 pub use read_store::ReadStore;
 pub use read_store::RpcIndexes;
 pub use read_store::RpcStateReader;
@@ -356,41 +375,6 @@ impl<S: ?Sized + BackingPackageStore> BackingPackageStore for &S {
 impl<S: ?Sized + BackingPackageStore> BackingPackageStore for &mut S {
     fn get_package_object(&self, package_id: &ObjectID) -> RtdResult<Option<PackageObject>> {
         BackingPackageStore::get_package_object(*self, package_id)
-    }
-}
-
-/// A BackingPackageStore that overlays objects on top of a backing store.
-/// This allows resolving packages from a set of objects (e.g., output objects from a transaction)
-/// before falling back to the backing store.
-pub struct OverlayBackingPackageStore<'a, S> {
-    overlay: &'a ObjectSet,
-    backing: S,
-}
-
-impl<'a, S> OverlayBackingPackageStore<'a, S> {
-    pub fn new(overlay: &'a ObjectSet, backing: S) -> Self {
-        Self { overlay, backing }
-    }
-}
-
-impl<S: BackingPackageStore> BackingPackageStore for OverlayBackingPackageStore<'_, S> {
-    fn get_package_object(&self, package_id: &ObjectID) -> RtdResult<Option<PackageObject>> {
-        // First check the overlay for the object
-        for obj in self.overlay.iter() {
-            if &obj.id() == package_id {
-                // Found in overlay - check if it's a package
-                fp_ensure!(
-                    obj.is_package(),
-                    RtdErrorKind::BadObjectType {
-                        error: format!("Package expected, Move object found: {package_id}"),
-                    }
-                    .into()
-                );
-                return Ok(Some(PackageObject::new(obj.clone())));
-            }
-        }
-        // Not in overlay, fall back to the backing store
-        self.backing.get_package_object(package_id)
     }
 }
 
@@ -716,7 +700,7 @@ impl From<&FullObjectRef> for FullObjectKey {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectOrTombstone {
     Object(Object),
     Tombstone(ObjectRef),

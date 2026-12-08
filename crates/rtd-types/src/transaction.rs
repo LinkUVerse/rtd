@@ -14,6 +14,7 @@ use crate::coin::{
     COIN_MODULE_NAME, INTO_BALANCE_FUNC_NAME, PUT_FUNC_NAME, REDEEM_FUNDS_FUNC_NAME,
     SEND_FUNDS_FUNC_NAME,
 };
+use crate::coin_regulation::parse_seize_auth;
 use crate::coin_reservation::{
     CoinReservationResolverTrait, ParsedDigest, ParsedObjectRefWithdrawal,
 };
@@ -214,6 +215,11 @@ pub enum WithdrawFrom {
         funder: RtdAddress,
         allowance: ObjectID,
     },
+    /// Seize from frozen `seized_from`'s balance under a `SeizeAuth` owned by the sender.
+    FrozenAddress {
+        seized_from: RtdAddress,
+        seize_auth: ObjectID,
+    },
     // TODO(address-balances): Add more options here, such as multi-party withdraws.
 }
 
@@ -251,12 +257,31 @@ impl FundsWithdrawalArg {
         }
     }
 
+    /// Seizes from `Balance<balance_type>` in the frozen `seized_from`'s address, gated by the
+    /// SeizeAuth object.
+    pub fn balance_from_frozen_address(
+        amount: u64,
+        balance_type: TypeTag,
+        seized_from: RtdAddress,
+        seize_auth: ObjectID,
+    ) -> Self {
+        Self {
+            reservation: Reservation::MaxAmountU64(amount),
+            type_arg: WithdrawalTypeArg::Balance(balance_type),
+            withdraw_from: WithdrawFrom::FrozenAddress {
+                seized_from,
+                seize_auth,
+            },
+        }
+    }
+
     /// The account debited by this withdrawal
     pub fn owner_for_withdrawal(&self, tx: &impl TransactionDataAPI) -> RtdAddress {
         match &self.withdraw_from {
             WithdrawFrom::Sender => tx.sender(),
             WithdrawFrom::Sponsor => tx.gas_owner(),
             WithdrawFrom::SenderAllowance { funder, .. } => *funder,
+            WithdrawFrom::FrozenAddress { seized_from, .. } => *seized_from,
         }
     }
 }
@@ -539,6 +564,7 @@ pub enum EndOfEpochTransactionKind {
     AddressAliasStateCreate,
     WriteAccumulatorStorageCost(WriteAccumulatorStorageCost),
     ForwardingAddressRegistryCreate,
+    FreezeListCreate,
 }
 
 impl EndOfEpochTransactionKind {
@@ -604,6 +630,10 @@ impl EndOfEpochTransactionKind {
 
     pub fn new_forwarding_address_registry_create() -> Self {
         Self::ForwardingAddressRegistryCreate
+    }
+
+    pub fn new_freeze_list_create() -> Self {
+        Self::FreezeListCreate
     }
 
     pub fn new_bridge_create(chain_identifier: ChainIdentifier) -> Self {
@@ -675,6 +705,7 @@ impl EndOfEpochTransactionKind {
                 }]
             }
             Self::ForwardingAddressRegistryCreate => vec![],
+            Self::FreezeListCreate => vec![],
         }
     }
 
@@ -717,6 +748,7 @@ impl EndOfEpochTransactionKind {
                 Either::Left(vec![SharedInputObject::RTD_SYSTEM_OBJ].into_iter())
             }
             Self::ForwardingAddressRegistryCreate => Either::Right(iter::empty()),
+            Self::FreezeListCreate => Either::Right(iter::empty()),
         }
     }
 
@@ -812,6 +844,13 @@ impl EndOfEpochTransactionKind {
                 if !config.create_forwarding_address_registry() {
                     return Err(UserInputError::Unsupported(
                         "forwarding address registry not enabled".to_string(),
+                    ));
+                }
+            }
+            Self::FreezeListCreate => {
+                if !config.create_freeze_list() {
+                    return Err(UserInputError::Unsupported(
+                        "freeze list not enabled".to_string(),
                     ));
                 }
             }
@@ -2217,6 +2256,15 @@ impl TransactionKind {
         self.get_coin_reservation_obj_refs().next().is_some()
     }
 
+    /// Whether the transaction declares a funds withdrawal other than a seize, counting coin
+    /// reservation inputs. A transaction that seizes may not.
+    pub fn has_non_seize_withdrawals(&self) -> bool {
+        self.has_coin_reservations()
+            || self
+                .get_funds_withdrawals()
+                .any(|w| !matches!(w.withdraw_from, WithdrawFrom::FrozenAddress { .. }))
+    }
+
     pub fn validity_check(&self, config: &ProtocolConfig) -> UserInputResult {
         match self {
             TransactionKind::ProgrammableTransaction(p) => p.validity_check(config)?,
@@ -3193,6 +3241,16 @@ pub trait TransactionDataAPI {
     /// declared funder, which is immutable on the allowance. Policy checks live in Move.
     fn check_allowance_inputs(&self, input_objects: &InputObjects) -> UserInputResult<()>;
 
+    /// Allows at most one `SeizeAuth` input per frozen address, and validates each
+    /// `WithdrawFrom::FrozenAddress`, of which there is at most one per frozen address, against its
+    /// loaded input object: the `SeizeAuth<T>` must be owned by the sender, be for the withdrawal's
+    /// `T`, name `seized_from`, and come from a freeze in an epoch before `epoch`.
+    fn check_seize_auth_inputs(
+        &self,
+        input_objects: &InputObjects,
+        epoch: EpochId,
+    ) -> UserInputResult<()>;
+
     // A cheap way to quickly check if the transaction has funds withdraws.
     fn has_funds_withdrawals(&self) -> bool;
 
@@ -3459,6 +3517,109 @@ impl TransactionDataAPI for TransactionDataV1 {
         Ok(())
     }
 
+    fn check_seize_auth_inputs(
+        &self,
+        input_objects: &InputObjects,
+        epoch: EpochId,
+    ) -> UserInputResult<()> {
+        let invalid = |error: String| UserInputError::InvalidWithdrawReservation { error };
+        // One per address keeps `SeizeAuths` keyed by address. Keying it by address and `T` would
+        // lift the limit.
+        let mut frozen_addresses = BTreeSet::new();
+        for object in input_objects.iter().filter_map(|input| input.as_object()) {
+            let Some((_, frozen, _)) = parse_seize_auth(object) else {
+                continue;
+            };
+            if !frozen_addresses.insert(frozen) {
+                return Err(invalid(format!(
+                    "A transaction may have at most one seize auth per frozen address, but has \
+                    more than one for {frozen}"
+                )));
+            }
+        }
+        // Receiving inputs are not locked, so a receive could take a coin version that a seize
+        // takes as an owned input.
+        if !frozen_addresses.is_empty() && !self.kind.receiving_objects().is_empty() {
+            return Err(invalid(
+                "A transaction with a seize auth may not have Receiving inputs".to_owned(),
+            ));
+        }
+        let seize_withdrawals: Vec<_> = self
+            .get_funds_withdrawals()
+            .filter_map(|w| match w.withdraw_from {
+                WithdrawFrom::FrozenAddress {
+                    seized_from,
+                    seize_auth,
+                } => {
+                    let WithdrawalTypeArg::Balance(coin_type) = w.type_arg;
+                    Some((seized_from, seize_auth, coin_type))
+                }
+                _ => None,
+            })
+            .collect();
+        if seize_withdrawals.is_empty() {
+            return Ok(());
+        }
+        if self.kind.has_non_seize_withdrawals() {
+            return Err(invalid(
+                "A transaction with a FrozenAddress withdrawal may not declare other withdrawals"
+                    .to_owned(),
+            ));
+        }
+        let objects_by_id: BTreeMap<ObjectID, &Object> = input_objects
+            .iter()
+            .filter_map(|input| Some((input.id(), input.as_object()?)))
+            .collect();
+        let mut seized_addresses = BTreeSet::new();
+        for (seized_from, seize_auth, coin_type) in seize_withdrawals {
+            if !seized_addresses.insert(seized_from) {
+                return Err(invalid(format!(
+                    "A transaction may have at most one FrozenAddress withdrawal per frozen \
+                    address, but has more than one from {seized_from}"
+                )));
+            }
+            let Some(object) = objects_by_id.get(&seize_auth) else {
+                return Err(invalid(format!(
+                    "Specified seize auth {seize_auth} not found among the tx inputs"
+                )));
+            };
+            // See `sender_seize_auths` for why a SeizeAuth must be address-owned.
+            if object.owner != Owner::AddressOwner(self.sender()) {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is not owned by the transaction sender"
+                )));
+            }
+            let Some((auth_coin_type, frozen, frozen_epoch)) = parse_seize_auth(object) else {
+                return Err(invalid(format!(
+                    "Specified seize auth {seize_auth} is not a rtd::coin_regulation::SeizeAuth"
+                )));
+            };
+            if frozen != seized_from {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is for {frozen}, not {seized_from}"
+                )));
+            }
+            if coin_type != *auth_coin_type {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is for {auth_coin_type}, not {coin_type}"
+                )));
+            }
+            // The address-funds scheduler admits this reservation without seeing unsettled
+            // runtime withdrawals from an object account, so a runtime withdrawal sequenced
+            // before the freeze plus a seize in the same commit could overdraw the account and
+            // fail settlement. A later epoch guarantees every pre-freeze runtime withdrawal has
+            // settled. Unfreezing waits an epoch after the last SeizeAuth destroy for the same
+            // reason.
+            if epoch <= frozen_epoch {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is for a freeze in epoch {frozen_epoch}, so it \
+                    cannot be used before a later epoch"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn has_funds_withdrawals(&self) -> bool {
         if self.is_gas_paid_from_address_balance() && self.gas_data().budget > 0 {
             return true;
@@ -3694,6 +3855,17 @@ impl TransactionDataAPI for TransactionDataV1 {
                             error: "Explicit sponsor withdrawals are not yet supported".to_string(),
                         }
                         .into());
+                    }
+                    // The SeizeAuth itself is checked after input loading, in
+                    // `check_seize_auth_inputs`.
+                    WithdrawFrom::FrozenAddress { .. } => {
+                        fp_ensure!(
+                            config.enable_coin_regulation(),
+                            UserInputError::Unsupported(
+                                "Frozen address withdrawals are not enabled".to_string()
+                            )
+                            .into()
+                        );
                     }
                     // The allowance itself is checked after input loading, in
                     // `check_allowance_inputs`.
@@ -4356,8 +4528,23 @@ impl SenderSignedData {
                     }
                 }
                 GenericSignature::MultiSigLegacy(multisig) => {
-                    if multisig.uses_mldsa65() && !config.mldsa65_auth() {
-                        return Err(mldsa65_multisig_unsupported());
+                    if multisig.uses_mldsa65() {
+                        if !config.mldsa65_auth() {
+                            return Err(mldsa65_multisig_unsupported());
+                        }
+                        // The deprecated format stays limited to the classical schemes,
+                        // which is all the SDKs encode for it. The same address can sign
+                        // in the upgraded format.
+                        if config.reject_mldsa65_in_legacy_multisig() {
+                            return Err(RtdErrorKind::UserInputError {
+                                error: UserInputError::Unsupported(
+                                    "ML-DSA-65 multisig members are not supported in the \
+                                     legacy multisig format"
+                                        .to_string(),
+                                ),
+                            }
+                            .into());
+                        }
                     }
                 }
             }

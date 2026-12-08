@@ -4,7 +4,10 @@
 use rtd_types::error::ErrorCategory;
 use tonic::Code;
 
+use crate::ledger_history::object_versions::ObjectRemovalKind;
 use crate::proto::google::rpc::{BadRequest, ErrorInfo, RetryInfo};
+use crate::proto::rtd::rpc::v2::ExecutionError;
+use crate::proto::rtd::rpc::v2::object_removal;
 pub use rtd_rpc::proto::rtd::rpc::v2::ErrorReason;
 
 pub type Result<T, E = RpcError> = std::result::Result<T, E>;
@@ -36,6 +39,23 @@ impl RpcError {
             message: None,
             details: None,
         }
+    }
+
+    pub fn code(&self) -> Code {
+        self.code
+    }
+
+    /// Whether this error carries an [`ErrorInfo`] with `reason`.
+    pub(crate) fn has_reason(&self, reason: ErrorReason) -> bool {
+        self.details
+            .as_ref()
+            .and_then(|details| details.error_info())
+            .is_some_and(|info| info.reason == reason.as_str_name())
+    }
+
+    pub fn with_details(mut self, details: ErrorDetails) -> Self {
+        self.details = Some(Box::new(details));
+        self
     }
 
     pub fn into_status_proto(self) -> crate::proto::google::rpc::Status {
@@ -93,52 +113,6 @@ impl From<rtd_types::storage::error::Error> for RpcError {
 
 impl From<anyhow::Error> for RpcError {
     fn from(value: anyhow::Error) -> Self {
-        // Pipeline stages may wrap an already classified RPC error in anyhow.
-        // Recover the owned error (including structured details) through context.
-        let value = match value.downcast::<Self>() {
-            Ok(error) => return error,
-            Err(value) => value,
-        };
-        // Keep transient dependency failures retryable even through anyhow context.
-        // Do not expose upstream transport details or reinterpret data errors as absence.
-        if let Some(status) = value
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<tonic::Status>())
-        {
-            // HTTP/2 may report a broken body as Unknown while retaining an
-            // I/O source. Only typed connection failures become retryable.
-            let transport_broken = value.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .or_else(|| {
-                        cause
-                            .downcast_ref::<h2::Error>()
-                            .and_then(h2::Error::get_io)
-                    })
-                    .is_some_and(|error| {
-                        matches!(
-                            error.kind(),
-                            std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionAborted
-                                | std::io::ErrorKind::BrokenPipe
-                                | std::io::ErrorKind::NotConnected
-                        )
-                    })
-            });
-            if status.code() == Code::Unknown && transport_broken {
-                return Self::new(Code::Unavailable, "Dependency connection interrupted");
-            }
-            let message = match status.code() {
-                Code::Unavailable => Some("Dependency unavailable"),
-                Code::DeadlineExceeded => Some("Dependency request timed out"),
-                Code::ResourceExhausted => Some("Dependency capacity exhausted"),
-                _ => None,
-            };
-            if let Some(message) = message {
-                return Self::new(status.code(), message);
-            }
-        }
         Self {
             code: Code::Internal,
             message: Some(value.to_string()),
@@ -316,6 +290,7 @@ pub struct ErrorDetails {
     error_info: Option<ErrorInfo>,
     bad_request: Option<BadRequest>,
     retry_info: Option<RetryInfo>,
+    execution_error: Option<ExecutionError>,
 }
 
 impl ErrorDetails {
@@ -335,12 +310,26 @@ impl ErrorDetails {
         self.retry_info.as_ref()
     }
 
+    pub fn execution_error(&self) -> Option<&ExecutionError> {
+        self.execution_error.as_ref()
+    }
+
     pub fn details(&self) -> &[prost_types::Any] {
         &[]
     }
 
+    pub fn with_error_info(mut self, error_info: ErrorInfo) -> Self {
+        self.error_info = Some(error_info);
+        self
+    }
+
     pub fn with_bad_request(mut self, bad_request: BadRequest) -> Self {
         self.bad_request = Some(bad_request);
+        self
+    }
+
+    pub fn with_execution_error(mut self, execution_error: ExecutionError) -> Self {
+        self.execution_error = Some(execution_error);
         self
     }
 
@@ -365,6 +354,12 @@ impl ErrorDetails {
                 prost_types::Any::from_msg(retry_info).expect("Message encoding cannot fail"),
             );
         }
+
+        if let Some(execution_error) = &self.execution_error {
+            details.push(
+                prost_types::Any::from_msg(execution_error).expect("Message encoding cannot fail"),
+            );
+        }
         details
     }
 }
@@ -373,6 +368,20 @@ impl ErrorDetails {
 pub struct ObjectNotFoundError {
     object_id: rtd_sdk_types::Address,
     version: Option<rtd_sdk_types::Version>,
+    max_version: Option<rtd_sdk_types::Version>,
+    checkpoint: Option<rtd_sdk_types::CheckpointSequenceNumber>,
+    removal: Option<ObjectRemoval>,
+}
+
+/// The deletion or wrap a read resolved to: the object is not found because the version the read
+/// selected removed it from the live set. Servers describe a removal only when they find it (see
+/// [`ObjectNotFoundError::removed`]). The removing transaction is not part of it:
+/// `ListObjectVersions` lists it when the request's `removal_read_mask` names `transaction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectRemoval {
+    /// The version at which the object was deleted or wrapped.
+    pub version: rtd_sdk_types::Version,
+    pub kind: ObjectRemovalKind,
 }
 
 impl ObjectNotFoundError {
@@ -380,6 +389,9 @@ impl ObjectNotFoundError {
         Self {
             object_id,
             version: None,
+            max_version: None,
+            checkpoint: None,
+            removal: None,
         }
     }
 
@@ -388,8 +400,51 @@ impl ObjectNotFoundError {
         version: rtd_sdk_types::Version,
     ) -> Self {
         Self {
-            object_id,
             version: Some(version),
+            ..Self::new(object_id)
+        }
+    }
+
+    /// The object had no version at or below `max_version`, or was deleted or wrapped at the
+    /// newest one.
+    pub fn new_with_max_version(
+        object_id: rtd_sdk_types::Address,
+        max_version: rtd_sdk_types::Version,
+    ) -> Self {
+        Self {
+            max_version: Some(max_version),
+            ..Self::new(object_id)
+        }
+    }
+
+    /// Bound the read by `checkpoint`: the object had no live state at the end of `checkpoint`,
+    /// or the exact version was not found or was written after `checkpoint`, or the newest
+    /// version at or below `max_version` was written after `checkpoint`, deleted or wrapped the
+    /// object, or does not exist.
+    pub fn at_checkpoint(self, checkpoint: rtd_sdk_types::CheckpointSequenceNumber) -> Self {
+        Self {
+            checkpoint: Some(checkpoint),
+            ..self
+        }
+    }
+
+    /// The read resolved to `removal`. The error keeps code `NotFound` and carries an
+    /// `OBJECT_REMOVED` [`ErrorInfo`] describing the removal.
+    ///
+    /// The detail is best effort: a server attaches it only when it finds the removal, so a
+    /// `NotFound` without it does not prove that the object never existed. A fullnode that has
+    /// pruned the removal's tombstone, or whose tombstone lookup refuses it as possibly below the
+    /// object lower bound, or a store that keeps no tombstones, answers a read that resolves to a
+    /// removal without it: with a plain `NotFound`, or, for an exact `version` or `max_version`
+    /// read on a fullnode that has pruned object versions, with `OUT_OF_RANGE` /
+    /// `BELOW_EARLIEST_AVAILABLE`, since the version may have been pruned. A fullnode that fails
+    /// to read the tombstone also answers without it, except for a `max_version` read without
+    /// `at_checkpoint`: that read selects its version with tombstones, so the failure fails the
+    /// read.
+    pub fn removed(self, removal: ObjectRemoval) -> Self {
+        Self {
+            removal: Some(removal),
+            ..self
         }
     }
 }
@@ -402,6 +457,14 @@ impl std::fmt::Display for ObjectNotFoundError {
             write!(f, " with version {version}")?;
         }
 
+        if let Some(max_version) = self.max_version {
+            write!(f, " with version at most {max_version}")?;
+        }
+
+        if let Some(checkpoint) = self.checkpoint {
+            write!(f, " at checkpoint {checkpoint}")?;
+        }
+
         write!(f, " not found")
     }
 }
@@ -410,7 +473,27 @@ impl std::error::Error for ObjectNotFoundError {}
 
 impl From<ObjectNotFoundError> for crate::RpcError {
     fn from(value: ObjectNotFoundError) -> Self {
-        Self::new(tonic::Code::NotFound, value.to_string())
+        let message = value.to_string();
+        let Some(removal) = value.removal else {
+            return Self::new(tonic::Code::NotFound, message);
+        };
+        let kind = object_removal::Kind::from(removal.kind).as_str_name();
+        let metadata = [
+            ("removedVersion", removal.version.to_string()),
+            ("removalKind", kind.to_owned()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+        let error_info = ErrorInfo::default()
+            .with_reason(ErrorReason::ObjectRemoved.as_str_name())
+            .with_domain(ErrorReason::DOMAIN)
+            .with_metadata(metadata);
+        Self {
+            code: Code::NotFound,
+            message: Some(message),
+            details: Some(Box::new(ErrorDetails::new().with_error_info(error_info))),
+        }
     }
 }
 
@@ -485,108 +568,66 @@ impl From<EpochNotFoundError> for crate::RpcError {
     }
 }
 
-#[cfg(test)]
-mod dependency_error_tests {
-    use super::*;
+/// Gas selection could not find enough RTD to cover the transaction's gas budget.
+#[derive(Debug)]
+pub struct InsufficientGasBalanceError {
+    owner: rtd_types::base_types::RtdAddress,
+    required_budget: u64,
+    coin_balance: u64,
+    address_balance: u64,
+}
 
-    #[tokio::test]
-    async fn classified_bad_request_keeps_structured_details() {
-        let bad_request = BadRequest::from(
-            crate::proto::google::rpc::bad_request::FieldViolation::new_at("digests", 2)
-                .with_description("invalid digest")
-                .with_reason(ErrorReason::FieldInvalid),
-        );
-        let expected = RpcError::from(bad_request.clone()).into_status_proto();
-        let wrapped = anyhow::Error::new(RpcError::from(bad_request))
-            .context("private read stage")
-            .context("private rendering stage");
-        let actual = RpcError::from(wrapped).into_status_proto();
-        assert_eq!(actual, expected);
-        assert!(!actual.details.is_empty());
-    }
-
-    #[test]
-    fn classified_rpc_error_survives_pipeline_anyhow_roundtrip() {
-        for code in [
-            Code::Unavailable,
-            Code::DeadlineExceeded,
-            Code::ResourceExhausted,
-            Code::NotFound,
-            Code::InvalidArgument,
-            Code::Internal,
-        ] {
-            let original = RpcError::new(code, "classified public error");
-            let wrapped = anyhow::Error::new(original)
-                .context("private pipeline stage")
-                .context("outer context");
-            let status: tonic::Status = RpcError::from(wrapped).into();
-            assert_eq!(status.code(), code);
-            assert_eq!(status.message(), "classified public error");
+impl InsufficientGasBalanceError {
+    pub fn new(
+        owner: rtd_types::base_types::RtdAddress,
+        required_budget: u64,
+        coin_balance: u64,
+        address_balance: u64,
+    ) -> Self {
+        Self {
+            owner,
+            required_budget,
+            coin_balance,
+            address_balance,
         }
     }
+}
 
-    #[test]
-    fn dependency_status_survives_nested_context_without_transport_details() {
-        for code in [
-            Code::Unavailable,
-            Code::DeadlineExceeded,
-            Code::ResourceExhausted,
-        ] {
-            let error = anyhow::Error::new(tonic::Status::new(code, "private transport endpoint"))
-                .context("read rows")
-                .context("resolve object");
-            let status: tonic::Status = RpcError::from(error).into();
-            assert_eq!(status.code(), code);
-            assert!(!status.message().contains("private"));
-            assert!(!status.message().contains("resolve object"));
-        }
+impl std::fmt::Display for InsufficientGasBalanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Unable to perform gas selection due to insufficient RTD \
+            balance (in address balance or coins) for account {} \
+            to satisfy required budget {}.",
+            self.owner, self.required_budget,
+        )
     }
+}
 
-    #[tokio::test]
-    async fn unknown_status_requires_typed_transport_failure_to_be_retryable() {
-        let mut upstream = tonic::Status::unknown("private h2 response body");
-        upstream.set_source(std::sync::Arc::new(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "private peer",
-        )));
-        let status: tonic::Status =
-            RpcError::from(anyhow::Error::new(upstream).context("read checkpoint")).into();
-        assert_eq!(status.code(), Code::Unavailable);
-        assert_eq!(status.message(), "Dependency connection interrupted");
-        let mut upstream = tonic::Status::unknown("h2 body failure");
-        let (client, peer) = tokio::io::duplex(1024);
-        drop(peer);
-        let transport_error = match h2::client::handshake(client).await {
-            Err(error) => error,
-            Ok((_, connection)) => connection.await.expect_err("closed peer must fail"),
-        };
-        assert!(transport_error.get_io().is_some());
-        upstream.set_source(std::sync::Arc::new(transport_error));
-        let status: tonic::Status = RpcError::from(anyhow::Error::new(upstream)).into();
-        assert_eq!(status.code(), Code::Unavailable);
-        let status: tonic::Status = RpcError::from(anyhow::Error::new(tonic::Status::unknown(
-            "UnexpectedEof is just a message",
-        )))
-        .into();
-        assert_eq!(status.code(), Code::Internal);
-    }
+impl std::error::Error for InsufficientGasBalanceError {}
 
-    #[test]
-    fn dependency_data_errors_are_not_reclassified_as_retryable_or_missing() {
-        for code in [
-            Code::Internal,
-            Code::DataLoss,
-            Code::NotFound,
-            Code::PermissionDenied,
-        ] {
-            let status: tonic::Status = RpcError::from(anyhow::Error::new(tonic::Status::new(
-                code,
-                "invalid stored data",
-            )))
-            .into();
-            assert_eq!(status.code(), Code::Internal);
+impl From<InsufficientGasBalanceError> for crate::RpcError {
+    fn from(value: InsufficientGasBalanceError) -> Self {
+        let metadata = [
+            ("owner", value.owner.to_string()),
+            ("requiredBudget", value.required_budget.to_string()),
+            ("coinBalance", value.coin_balance.to_string()),
+            ("addressBalance", value.address_balance.to_string()),
+        ]
+        .into_iter()
+        .map(|(key, metadata_value)| (key.to_owned(), metadata_value))
+        .collect();
+        let error_info = ErrorInfo::default()
+            .with_reason(ErrorReason::InsufficientGasBalance.as_str_name())
+            .with_domain(ErrorReason::DOMAIN)
+            .with_metadata(metadata);
+        let details = ErrorDetails::new().with_error_info(error_info);
+
+        Self {
+            code: Code::InvalidArgument,
+            message: Some(value.to_string()),
+            details: Some(Box::new(details)),
         }
-        let status: tonic::Status = RpcError::from(anyhow::anyhow!("corrupt object")).into();
-        assert_eq!(status.code(), Code::Internal);
     }
 }

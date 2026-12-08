@@ -92,8 +92,6 @@ members = [
     "crates/linku-network",
     "crates/linku-service",
     "crates/prometheus-closure-metric",
-    "crates/rtd-bigtable-proto",
-    "crates/rtd-rpc-cursor",
     "crates/shared-crypto",
     "crates/simulacrum",
     "crates/rtd",
@@ -228,7 +226,7 @@ members = [
 
 [workspace.package]
 # This version string will be inherited by rtd-core, rtd-faucet, rtd-node, rtd-tools, rtd-sdk, rtd-move-build, and rtd crates.
-version = "1.85.0"
+version = "1.87.0"
 
 [profile.release]
 # debug = 1 means line charts only, which is minimum needed for good stack traces
@@ -343,9 +341,6 @@ opt-level = 2
 [profile.test.package.fastcrypto-zkp]
 opt-level = 2
 
-[profile.test.package.fastcrypto-tbls]
-opt-level = 2
-
 [profile.test.package.fastcrypto-vdf]
 opt-level = 2
 
@@ -354,11 +349,16 @@ opt-level = 2
 
 [profile.simulator]
 inherits = "test"
-debug = true
 debug-assertions = true
 overflow-checks = true
 # opt-level 1 gives >5x speedup for simulator tests without slowing down build times very much.
 opt-level = 1
+
+# rtd-core's unit-test build is the last unit to finish in a simtest build, running nearly alone.
+# Non-incremental builds such as CI's default to 16 codegen units; more let it use the idle cores.
+# This also applies to the rtd-core library; simtest runtime did not measurably change.
+[profile.simulator.package.rtd-core]
+codegen-units = 256
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
@@ -468,7 +468,7 @@ futures-core = "0.3.21"
 git-version = "0.3.5"
 governor = "0.6.0"
 gcp_auth = "0.12.6"
-h2 = "0.4.19"
+h2 = "0.4.20"
 hdrhistogram = "7.5.1"
 headers = "0.4.0"
 hex = "0.4.3"
@@ -617,17 +617,17 @@ tokio-tungstenite = { version = "0.26.2", features = ["connect"] }
 tokio-util = "0.7.18"
 toml = { version = "0.7.4", features = ["preserve_order"] }
 toml_edit = { version = "0.19.10" }
-tonic = { version = "0.14.6", features = [
+tonic = { version = "0.14.9", features = [
   "zstd",
   "transport",
   "tls-webpki-roots",
 ] }
-tonic-build = "0.14.6"
-tonic-prost = "0.14.6"
-tonic-prost-build = "0.14.6"
-tonic-health = "0.14.6"
-tonic-reflection = "0.14.6"
-tonic-web = "0.14.6"
+tonic-build = "0.14.9"
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+tonic-health = "0.14.9"
+tonic-reflection = "0.14.9"
+tonic-web = "0.14.9"
 tonic-rustls = "0.3.0"
 tower = { version = "0.5", features = [
   "full",
@@ -702,13 +702,13 @@ move-abstract-stack = { path = "external-crates/move/crates/move-abstract-stack"
 move-analyzer = { path = "external-crates/move/crates/move-analyzer" }
 move-trace-format = { path = "external-crates/move/crates/move-trace-format" }
 
-fastcrypto = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "a58b2984d6ac827b40c48fc0f2478a46569b5b17" }
-fastcrypto-threshold = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "a58b2984d6ac827b40c48fc0f2478a46569b5b17" }
-fastcrypto-zkp = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "a58b2984d6ac827b40c48fc0f2478a46569b5b17", package = "fastcrypto-zkp" }
-fastcrypto-vdf = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "a58b2984d6ac827b40c48fc0f2478a46569b5b17", features = [
+fastcrypto = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16" }
+fastcrypto-threshold = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16" }
+fastcrypto-zkp = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16", package = "fastcrypto-zkp" }
+fastcrypto-vdf = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16", features = [
   "experimental",
 ] }
-fastcrypto-pq = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "a58b2984d6ac827b40c48fc0f2478a46569b5b17" }
+fastcrypto-pq = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16" }
 passkey-types = { version = "0.4.0" }
 passkey-client = { version = "0.4.0" }
 passkey-authenticator = { version = "0.4.0" }
@@ -730,9 +730,9 @@ anemo-cli = { git = "https://github.com/linkuverse/anemo.git", rev = "845a9b5aab
 anemo-tower = { git = "https://github.com/linkuverse/anemo.git", rev = "845a9b5aab1f8b78fb67c0e8e1998cb2e6a4d72e" }
 
 # core-types from the new sdk for use in gRPC
-rtd-sdk-types = { git = "https://github.com/LinkUVerse/rtd-rust-sdk.git", rev = "4b4ab27df7ed9189848d65dca55f8ddd5b0e7526", features = [ "hash", "serde" ] }
-rtd-crypto = { git = "https://github.com/LinkUVerse/rtd-rust-sdk.git", rev = "4b4ab27df7ed9189848d65dca55f8ddd5b0e7526", features = [ "ed25519", "secp256r1", "secp256k1", "passkey", "zklogin", "mldsa65" ] }
-rtd-rpc = { git = "https://github.com/LinkUVerse/rtd-rust-sdk.git", rev = "4b4ab27df7ed9189848d65dca55f8ddd5b0e7526", features = [ "unstable" ] }
+rtd-sdk-types = { git = "https://github.com/LinkUVerse/rtd-rust-sdk.git", rev = "9d696716c72c", features = [ "hash", "serde" ] }
+rtd-crypto = { git = "https://github.com/LinkUVerse/rtd-rust-sdk.git", rev = "9d696716c72c", features = [ "ed25519", "secp256r1", "secp256k1", "passkey", "zklogin", "mldsa65" ] }
+rtd-rpc = { git = "https://github.com/LinkUVerse/rtd-rust-sdk.git", rev = "9d696716c72c", features = [ "unstable" ] }
 
 ### Workspace Members ###
 anemo-benchmark = { path = "crates/anemo-benchmark" }
@@ -853,17 +853,7 @@ rtd-execution = { path = "rtd-execution" }
 # move-vm-runtime = { path = "external-crates/move/move-vm/runtime" }
 # move-bytecode-verifier = { path = "external-crates/move/move-bytecode-verifier" }
 
-jsonrpsee = { version = "0.24.9", features = ["server", "macros", "ws-client", "http-client", "jsonrpsee-core"] }
-move-package-alt = { path = "external-crates/move/crates/move-package-alt" }
-move-package-alt-compilation = { path = "external-crates/move/crates/move-package-alt-compilation" }
-fastcrypto-tbls = { git = "https://github.com/LinkUVerse/fastcrypto", rev = "076bf5ad8cea140dc7cf5c5861c24a36acdf64ce" }
-rtd-bigtable-proto = { path = "crates/rtd-bigtable-proto" }
-rtd-rpc-cursor = { path = "crates/rtd-rpc-cursor" }
 [patch.crates-io]
 async-graphql = { git = "https://github.com/amnn/async-graphql", branch = "v7.0.1-react-18-graphiql-4" }
 async-graphql-axum = { git = "https://github.com/amnn/async-graphql", branch = "v7.0.1-react-18-graphiql-4" }
 async-graphql-value = { git = "https://github.com/amnn/async-graphql", branch = "v7.0.1-react-18-graphiql-4" }
-# h2 master plus hyperium/h2#983 (clients ignore frames on streams they reset and forgot), kept on
-# a fork branch so the commit stays fetchable while the PR is in review; remove once an h2 release
-# includes it.
-h2 = { git = "https://github.com/nickvikeras/h2", rev = "44260b15da7d6cf15c241295a2d27917c157f4c8" }

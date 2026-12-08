@@ -13,35 +13,31 @@ const { networkConfig, useNetworkVariable } = createNetworkConfig({
     localnet: {
         url: getFullnodeUrl("localnet"),
         variables: {
-            explorer: explorerUrl(import.meta.env.VITE_RTD_LOCALNET_EXPLORER_URL),
+            explorer: (id: string) => `https://explorer.polymedia.app/object/${id}/?network=local`,
             ...LocalnetPackage,
         },
     },
-    ...(import.meta.env.VITE_RTD_DEVNET_RPC_URL ? { devnet: {
-        url: import.meta.env.VITE_RTD_DEVNET_RPC_URL,
+    devnet: {
+        url: getFullnodeUrl("devnet"),
         variables: {
-            explorer: explorerUrl(import.meta.env.VITE_RTD_DEVNET_EXPLORER_URL),
+            explorer: (id: string) => `https://suiscan.xyz/devnet/object/${id}/`,
             ...DevnetPackage,
         },
-    } } : {}),
-    ...(import.meta.env.VITE_RTD_TESTNET_RPC_URL ? { testnet: {
-        url: import.meta.env.VITE_RTD_TESTNET_RPC_URL,
+    },
+    testnet: {
+        url: getFullnodeUrl("testnet"),
         variables: {
-            explorer: explorerUrl(import.meta.env.VITE_RTD_TESTNET_EXPLORER_URL),
+            explorer: (id: string) => `https://suiscan.xyz/testnet/object/${id}/`,
             ...TestnetPackage,
         },
-    } } : {}),
-    ...(import.meta.env.VITE_RTD_MAINNET_RPC_URL ? { mainnet: {
-        url: import.meta.env.VITE_RTD_MAINNET_RPC_URL,
+    },
+    mainnet: {
+        url: getFullnodeUrl("mainnet"),
         variables: {
-            explorer: explorerUrl(import.meta.env.VITE_RTD_MAINNET_EXPLORER_URL),
+            explorer: (id: string) => `https://suiscan.xyz/mainnet/object/${id}/`,
             ...MainnetPackage,
         },
-    } } : {}),
+    },
 });
-
-function explorerUrl(base: string | undefined): (id: string) => string | undefined {
-    return (id) => base?.trim() ? `${base.replace(/\/$/, "")}/object/${encodeURIComponent(id)}` : undefined;
-}
 
 export { networkConfig, useNetworkVariable };

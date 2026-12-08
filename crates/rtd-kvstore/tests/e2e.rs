@@ -7,6 +7,7 @@
 //! creates the required tables, and tears everything down when done.
 //! Tests require `gcloud`, `cbt`, and the BigTable emulator on PATH.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
@@ -43,6 +44,7 @@ use rtd_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
 use rtd_kvstore::PipelineLayer;
 use rtd_kvstore::ScanDirection;
 use rtd_kvstore::default_committer_config;
+use rtd_kvstore::tables::objects::ObjectVersionRow;
 use rtd_kvstore::tables::{checkpoints, epochs, transactions};
 use rtd_kvstore::testing::BigTableEmulator;
 use rtd_kvstore::testing::INSTANCE_ID;
@@ -773,7 +775,7 @@ async fn test_indexer_e2e() -> Result<()> {
     // get_package_versions: paginate versions
     let versions = harness
         .bigtable_client()
-        .get_package_versions(original_id, max_checkpoint, None, None, 10, false)
+        .get_package_versions(original_id, max_checkpoint, 0..u64::MAX, 10, false)
         .await?;
     assert_eq!(versions.len(), 1);
     assert_eq!(versions[0].package_version, package_version);
@@ -781,23 +783,34 @@ async fn test_indexer_e2e() -> Result<()> {
     // get_packages_by_checkpoint_range: should include the published package
     let by_cp = harness
         .bigtable_client()
-        .get_packages_by_checkpoint_range(None, None, 100, false)
+        .get_packages_by_checkpoint_range(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            100,
+            false,
+        )
         .await?;
     assert!(
         by_cp.iter().any(|p| p.package_id == package_id.to_vec()),
         "published package should appear in checkpoint range scan",
     );
 
-    // get_system_packages: genesis system packages (0x1, 0x2, etc.)
-    let sys_pkgs = harness
-        .bigtable_client()
-        .get_system_packages(max_checkpoint, None, 100)
-        .await?;
-    assert!(
-        !sys_pkgs.is_empty(),
-        "there should be system packages from genesis"
-    );
-    for pkg in &sys_pkgs {
+    // get_system_package_ids: genesis system packages (0x1, 0x2, etc.), in ascending order, each
+    // with a system package version in `packages`.
+    let sys_ids = harness.bigtable_client().get_system_package_ids().await?;
+    for expected in [ObjectID::from_single_byte(1), ObjectID::from_single_byte(2)] {
+        assert!(
+            sys_ids.contains(&expected),
+            "genesis system package {expected} missing from {sys_ids:?}"
+        );
+    }
+    assert!(sys_ids.is_sorted(), "{sys_ids:?}");
+    for id in &sys_ids {
+        let pkg = harness
+            .bigtable_client()
+            .get_package_latest(*id, max_checkpoint)
+            .await?
+            .expect("system package has a version");
         assert!(pkg.is_system_package);
     }
 
@@ -1225,6 +1238,71 @@ async fn test_protocol_configs_v2() -> Result<()> {
     Ok(())
 }
 
+/// Every checkpoint's contents, from genesis through one holding a user transaction, rebuild
+/// from the `cs` cell and the user signatures stored with each transaction to the contents in
+/// the `c` cell, whose digest the summary commits to.
+#[tokio::test]
+async fn test_checkpoint_contents_without_signatures() -> Result<()> {
+    let mut harness = TestHarness::new().await?;
+
+    let transfer = harness
+        .tx_builder()
+        .await?
+        .transfer_rtd(Some(1), RtdAddress::random_for_testing_only())
+        .build();
+    let (_, last_cp) = harness.execute(transfer).await?;
+    harness.wait_for_watermark(last_cp, 0).await?;
+
+    let checkpoint_numbers: Vec<u64> = (0..=last_cp).collect();
+    let checkpoints = harness.client.get_checkpoints(&checkpoint_numbers).await?;
+    assert_eq!(checkpoints.len(), checkpoint_numbers.len());
+
+    let mut user_signature_count = 0;
+    for indexed in checkpoints {
+        let summary = indexed.summary.context("row has no summary")?;
+        let sequence_number = summary.sequence_number;
+        let contents = indexed.contents.context("row has no `c` cell")?;
+        let contents_without_signatures = indexed
+            .contents_without_signatures
+            .with_context(|| format!("checkpoint {sequence_number} has no `cs` cell"))?;
+
+        let digests: Vec<_> = contents_without_signatures
+            .iter()
+            .map(|digests| digests.transaction)
+            .collect();
+        let mut signatures_by_digest: HashMap<_, _> = harness
+            .client
+            .get_transactions(&digests)
+            .await?
+            .into_iter()
+            .map(|tx| (tx.digest, tx.signatures.unwrap_or_default()))
+            .collect();
+        let user_signatures = digests
+            .iter()
+            .map(|digest| {
+                signatures_by_digest
+                    .remove(digest)
+                    .with_context(|| format!("transaction {digest} is not indexed"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        user_signature_count += user_signatures.iter().map(Vec::len).sum::<usize>();
+
+        let rebuilt = contents_without_signatures
+            .with_signatures(user_signatures, &summary.content_digest)
+            .with_context(|| format!("rebuilding checkpoint {sequence_number}"))?;
+        // `CheckpointContents` equality also compares the cached digest, which `rebuilt` has
+        // computed.
+        contents.digest();
+        assert_eq!(rebuilt, contents);
+    }
+    assert!(
+        user_signature_count > 0,
+        "no checkpoint has a user signature"
+    );
+
+    Ok(())
+}
+
 /// Version-bounded object reads see the state left by the object's latest change at or below
 /// that version, through creation, mutation, wrapping, unwrapping, and deletion: tombstones hide
 /// the object at the versions where it was wrapped or deleted, and pages of live versions skip
@@ -1348,19 +1426,42 @@ async fn test_object_tombstones() -> Result<()> {
                 "{id} at version {version}",
             );
 
+            // The exact-version read, and the row at that version read with and without the
+            // object's contents, which keeps a deletion or wrap there.
+            let expected_exact = live_versions.contains(&version).then_some(version);
             let exact = harness
                 .bigtable_client()
                 .get_objects(&[ObjectKey(id, version)])
                 .await?;
-            let expected_exact = live_versions.contains(&version).then_some(version);
             assert_eq!(
                 exact.first().map(|o| o.version()),
                 expected_exact,
                 "{id} exactly at version {version}",
             );
+            let changed_here = history
+                .iter()
+                .find(|(changed_at, _)| *changed_at == version)
+                .map(|(_, status)| *status);
+            for with_contents in [true, false] {
+                let rows: Vec<(ObjectKey, ObjectVersionRow)> = harness
+                    .bigtable_client()
+                    .get_object_rows_stream(vec![ObjectKey(id, version)], with_contents)
+                    .await?
+                    .try_collect()
+                    .await?;
+                let status = rows.first().map(|(_, row)| match row {
+                    ObjectVersionRow::Live(_) => ObjectStatus::Live,
+                    ObjectVersionRow::Tombstone(tombstone) => tombstone.status,
+                });
+                assert_eq!(
+                    status, changed_here,
+                    "{id} row at version {version}, with contents {with_contents}",
+                );
+            }
         }
 
-        // Both objects end deleted, so neither has a latest version.
+        // Both objects end deleted, so neither has a latest version, even though their older
+        // live versions remain.
         assert!(
             harness
                 .bigtable_client()

@@ -50,6 +50,8 @@ title: Module `rtd_system::rtd_system_state_inner`
 -  [Function `update_candidate_validator_worker_pubkey`](#rtd_system_rtd_system_state_inner_update_candidate_validator_worker_pubkey)
 -  [Function `update_validator_next_epoch_network_pubkey`](#rtd_system_rtd_system_state_inner_update_validator_next_epoch_network_pubkey)
 -  [Function `update_candidate_validator_network_pubkey`](#rtd_system_rtd_system_state_inner_update_candidate_validator_network_pubkey)
+-  [Function `update_validator_next_epoch_pq_pubkey`](#rtd_system_rtd_system_state_inner_update_validator_next_epoch_pq_pubkey)
+-  [Function `update_candidate_validator_pq_pubkey`](#rtd_system_rtd_system_state_inner_update_candidate_validator_pq_pubkey)
 -  [Function `advance_epoch`](#rtd_system_rtd_system_state_inner_advance_epoch)
 -  [Function `epoch`](#rtd_system_rtd_system_state_inner_epoch)
 -  [Function `protocol_version`](#rtd_system_rtd_system_state_inner_protocol_version)
@@ -76,7 +78,17 @@ title: Module `rtd_system::rtd_system_state_inner`
 -  [Macro function `mul_div`](#rtd_system_rtd_system_state_inner_mul_div)
 
 
-<pre><code><b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
+<pre><code><b>use</b> <a href="../std/address.md#std_address">std::address</a>;
+<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
+<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
+<b>use</b> <a href="../std/internal.md#std_internal">std::internal</a>;
+<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
+<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
+<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
+<b>use</b> <a href="../std/u128.md#std_u128">std::u128</a>;
+<b>use</b> <a href="../std/u64.md#std_u64">std::u64</a>;
+<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
+<b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
 <b>use</b> <a href="../rtd/accumulator_settlement.md#rtd_accumulator_settlement">rtd::accumulator_settlement</a>;
 <b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
 <b>use</b> <a href="../rtd/bag.md#rtd_bag">rtd::bag</a>;
@@ -113,16 +125,6 @@ title: Module `rtd_system::rtd_system_state_inner`
 <b>use</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set">rtd_system::validator_set</a>;
 <b>use</b> <a href="../rtd_system/validator_wrapper.md#rtd_system_validator_wrapper">rtd_system::validator_wrapper</a>;
 <b>use</b> <a href="../rtd_system/voting_power.md#rtd_system_voting_power">rtd_system::voting_power</a>;
-<b>use</b> <a href="../std/address.md#std_address">std::address</a>;
-<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
-<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
-<b>use</b> <a href="../std/internal.md#std_internal">std::internal</a>;
-<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
-<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
-<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
-<b>use</b> <a href="../std/u128.md#std_u128">std::u128</a>;
-<b>use</b> <a href="../std/u64.md#std_u64">std::u64</a>;
-<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
 </code></pre>
 
 
@@ -2185,6 +2187,69 @@ Not checked for duplicates. Uniqueness check is performed in <code><a href="../r
         .<a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_validators">validators</a>
         .candidate_validator_mut(ctx.sender())
         .update_candidate_network_pubkey(network_pubkey)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_system_rtd_system_state_inner_update_validator_next_epoch_pq_pubkey"></a>
+
+## Function `update_validator_next_epoch_pq_pubkey`
+
+Update the post-quantum public key that a validator has in <code>role</code>.
+The change will only take effects starting from the next epoch.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_RtdSystemStateInnerV2">rtd_system::rtd_system_state_inner::RtdSystemStateInnerV2</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../rtd/tx_context.md#rtd_tx_context_TxContext">rtd::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_RtdSystemStateInnerV2">RtdSystemStateInnerV2</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    self.<a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_validators">validators</a>.<a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(role, pubkey, proof_of_possession, ctx)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_system_rtd_system_state_inner_update_candidate_validator_pq_pubkey"></a>
+
+## Function `update_candidate_validator_pq_pubkey`
+
+Update the post-quantum public key that a candidate validator has in <code>role</code>.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_RtdSystemStateInnerV2">rtd_system::rtd_system_state_inner::RtdSystemStateInnerV2</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../rtd/tx_context.md#rtd_tx_context_TxContext">rtd::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_RtdSystemStateInnerV2">RtdSystemStateInnerV2</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    self.<a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_validators">validators</a>.<a href="../rtd_system/rtd_system_state_inner.md#rtd_system_rtd_system_state_inner_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(role, pubkey, proof_of_possession, ctx)
 }
 </code></pre>
 

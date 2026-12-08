@@ -16,6 +16,183 @@ create
 allocate_tokens
 	fun
 	0x3::genesis
+StakeSubsidy
+	public struct
+	0x3::stake_subsidy
+create
+	public(package) fun
+	0x3::stake_subsidy
+advance_epoch
+	public(package) fun
+	0x3::stake_subsidy
+current_epoch_subsidy_amount
+	public fun
+	0x3::stake_subsidy
+get_distribution_counter
+	public(package) fun
+	0x3::stake_subsidy
+StakingPool
+	public struct
+	0x3::staking_pool
+PoolTokenExchangeRate
+	public struct
+	0x3::staking_pool
+StakedRtd
+	public struct
+	0x3::staking_pool
+FungibleStakedRtd
+	public struct
+	0x3::staking_pool
+FungibleStakedRtdData
+	public struct
+	0x3::staking_pool
+FungibleStakedRtdDataKey
+	public struct
+	0x3::staking_pool
+UnderflowRtdBalance
+	public struct
+	0x3::staking_pool
+new
+	public(package) fun
+	0x3::staking_pool
+request_add_stake
+	public(package) fun
+	0x3::staking_pool
+request_withdraw_stake
+	public(package) fun
+	0x3::staking_pool
+redeem_fungible_staked_rtd
+	public(package) fun
+	0x3::staking_pool
+calculate_fungible_staked_rtd_withdraw_amount
+	fun
+	0x3::staking_pool
+convert_to_fungible_staked_rtd
+	public(package) fun
+	0x3::staking_pool
+withdraw_from_principal
+	public(package) fun
+	0x3::staking_pool
+unwrap_staked_rtd
+	fun
+	0x3::staking_pool
+deposit_rewards
+	public(package) fun
+	0x3::staking_pool
+process_pending_stakes_and_withdraws
+	public(package) fun
+	0x3::staking_pool
+process_pending_stake_withdraw
+	fun
+	0x3::staking_pool
+process_pending_stake
+	public(package) fun
+	0x3::staking_pool
+withdraw_rewards
+	fun
+	0x3::staking_pool
+activate_staking_pool
+	public(package) fun
+	0x3::staking_pool
+deactivate_staking_pool
+	public(package) fun
+	0x3::staking_pool
+rtd_balance
+	public fun
+	0x3::staking_pool
+pool_id
+	public fun
+	0x3::staking_pool
+fungible_staked_rtd_pool_id
+	public fun
+	0x3::staking_pool
+staked_rtd_amount
+	public fun
+	0x3::staking_pool
+stake_activation_epoch
+	public fun
+	0x3::staking_pool
+is_preactive
+	public fun
+	0x3::staking_pool
+activation_epoch
+	public(package) fun
+	0x3::staking_pool
+is_inactive
+	public fun
+	0x3::staking_pool
+fungible_staked_rtd_value
+	public fun
+	0x3::staking_pool
+split_fungible_staked_rtd
+	public fun
+	0x3::staking_pool
+join_fungible_staked_rtd
+	public fun
+	0x3::staking_pool
+split
+	public fun
+	0x3::staking_pool
+split_staked_rtd
+	public entry fun
+	0x3::staking_pool
+join_staked_rtd
+	public entry fun
+	0x3::staking_pool
+is_equal_staking_metadata
+	public fun
+	0x3::staking_pool
+pool_token_exchange_rate_at_epoch
+	public fun
+	0x3::staking_pool
+pending_stake_amount
+	public fun
+	0x3::staking_pool
+pending_stake_withdraw_amount
+	public fun
+	0x3::staking_pool
+exchange_rates
+	public(package) fun
+	0x3::staking_pool
+rtd_amount
+	public fun
+	0x3::staking_pool
+pool_token_amount
+	public fun
+	0x3::staking_pool
+is_preactive_at_epoch
+	fun
+	0x3::staking_pool
+get_rtd_amount
+	fun
+	0x3::staking_pool
+get_token_amount
+	fun
+	0x3::staking_pool
+initial_exchange_rate
+	fun
+	0x3::staking_pool
+check_balance_invariants
+	fun
+	0x3::staking_pool
+calculate_rewards
+	public(package) fun
+	0x3::staking_pool
+StorageFund
+	public struct
+	0x3::storage_fund
+new
+	public(package) fun
+	0x3::storage_fund
+advance_epoch
+	public(package) fun
+	0x3::storage_fund
+total_object_storage_rebates
+	public fun
+	0x3::storage_fund
+total_balance
+	public fun
+	0x3::storage_fund
 RtdSystemState
 	public struct
 	0x3::rtd_system
@@ -132,6 +309,12 @@ update_validator_next_epoch_network_pubkey
 	0x3::rtd_system
 update_candidate_validator_network_pubkey
 	public entry fun
+	0x3::rtd_system
+update_validator_next_epoch_pq_pubkey
+	entry fun
+	0x3::rtd_system
+update_candidate_validator_pq_pubkey
+	entry fun
 	0x3::rtd_system
 validator_address_by_pool_id
 	public fun
@@ -319,6 +502,12 @@ update_validator_next_epoch_network_pubkey
 update_candidate_validator_network_pubkey
 	public(package) fun
 	0x3::rtd_system_state_inner
+update_validator_next_epoch_pq_pubkey
+	public(package) fun
+	0x3::rtd_system_state_inner
+update_candidate_validator_pq_pubkey
+	public(package) fun
+	0x3::rtd_system_state_inner
 advance_epoch
 	public(package) fun
 	0x3::rtd_system_state_inner
@@ -388,184 +577,10 @@ extra_fields
 extra_fields_mut
 	public(package) fun
 	0x3::rtd_system_state_inner
-StakeSubsidy
-	public struct
-	0x3::stake_subsidy
-create
-	public(package) fun
-	0x3::stake_subsidy
-advance_epoch
-	public(package) fun
-	0x3::stake_subsidy
-current_epoch_subsidy_amount
-	public fun
-	0x3::stake_subsidy
-get_distribution_counter
-	public(package) fun
-	0x3::stake_subsidy
-StakingPool
-	public struct
-	0x3::staking_pool
-PoolTokenExchangeRate
-	public struct
-	0x3::staking_pool
-StakedRtd
-	public struct
-	0x3::staking_pool
-FungibleStakedRtd
-	public struct
-	0x3::staking_pool
-FungibleStakedRtdData
-	public struct
-	0x3::staking_pool
-FungibleStakedRtdDataKey
-	public struct
-	0x3::staking_pool
-UnderflowRtdBalance
-	public struct
-	0x3::staking_pool
-new
-	public(package) fun
-	0x3::staking_pool
-request_add_stake
-	public(package) fun
-	0x3::staking_pool
-request_withdraw_stake
-	public(package) fun
-	0x3::staking_pool
-redeem_fungible_staked_rtd
-	public(package) fun
-	0x3::staking_pool
-calculate_fungible_staked_rtd_withdraw_amount
-	fun
-	0x3::staking_pool
-convert_to_fungible_staked_rtd
-	public(package) fun
-	0x3::staking_pool
-withdraw_from_principal
-	public(package) fun
-	0x3::staking_pool
-unwrap_staked_rtd
-	fun
-	0x3::staking_pool
-deposit_rewards
-	public(package) fun
-	0x3::staking_pool
-process_pending_stakes_and_withdraws
-	public(package) fun
-	0x3::staking_pool
-process_pending_stake_withdraw
-	fun
-	0x3::staking_pool
-process_pending_stake
-	public(package) fun
-	0x3::staking_pool
-withdraw_rewards
-	fun
-	0x3::staking_pool
-activate_staking_pool
-	public(package) fun
-	0x3::staking_pool
-deactivate_staking_pool
-	public(package) fun
-	0x3::staking_pool
-rtd_balance
-	public fun
-	0x3::staking_pool
-pool_id
-	public fun
-	0x3::staking_pool
-fungible_staked_rtd_pool_id
-	public fun
-	0x3::staking_pool
-staked_rtd_amount
-	public fun
-	0x3::staking_pool
-stake_activation_epoch
-	public fun
-	0x3::staking_pool
-is_preactive
-	public fun
-	0x3::staking_pool
-activation_epoch
-	public(package) fun
-	0x3::staking_pool
-is_inactive
-	public fun
-	0x3::staking_pool
-fungible_staked_rtd_value
-	public fun
-	0x3::staking_pool
-split_fungible_staked_rtd
-	public fun
-	0x3::staking_pool
-join_fungible_staked_rtd
-	public fun
-	0x3::staking_pool
-split
-	public fun
-	0x3::staking_pool
-split_staked_rtd
-	public entry fun
-	0x3::staking_pool
-join_staked_rtd
-	public entry fun
-	0x3::staking_pool
-is_equal_staking_metadata
-	public fun
-	0x3::staking_pool
-pool_token_exchange_rate_at_epoch
-	public fun
-	0x3::staking_pool
-pending_stake_amount
-	public fun
-	0x3::staking_pool
-pending_stake_withdraw_amount
-	public fun
-	0x3::staking_pool
-exchange_rates
-	public(package) fun
-	0x3::staking_pool
-rtd_amount
-	public fun
-	0x3::staking_pool
-pool_token_amount
-	public fun
-	0x3::staking_pool
-is_preactive_at_epoch
-	fun
-	0x3::staking_pool
-get_rtd_amount
-	fun
-	0x3::staking_pool
-get_token_amount
-	fun
-	0x3::staking_pool
-initial_exchange_rate
-	fun
-	0x3::staking_pool
-check_balance_invariants
-	fun
-	0x3::staking_pool
-calculate_rewards
-	public(package) fun
-	0x3::staking_pool
-StorageFund
-	public struct
-	0x3::storage_fund
-new
-	public(package) fun
-	0x3::storage_fund
-advance_epoch
-	public(package) fun
-	0x3::storage_fund
-total_object_storage_rebates
-	public fun
-	0x3::storage_fund
-total_balance
-	public fun
-	0x3::storage_fund
 ValidatorMetadata
+	public struct
+	0x3::validator
+PqPubkeyKey
 	public struct
 	0x3::validator
 Validator
@@ -694,6 +709,12 @@ next_epoch_protocol_pubkey_bytes
 next_epoch_proof_of_possession
 	public fun
 	0x3::validator
+pq_pubkeys
+	public(package) fun
+	0x3::validator
+metadata_pq_pubkey
+	fun
+	0x3::validator
 next_epoch_network_pubkey_bytes
 	public fun
 	0x3::validator
@@ -799,7 +820,25 @@ update_next_epoch_worker_pubkey
 update_candidate_worker_pubkey
 	public(package) fun
 	0x3::validator
+update_next_epoch_pq_pubkey
+	public(package) fun
+	0x3::validator
+update_candidate_pq_pubkey
+	public(package) fun
+	0x3::validator
+set_pq_pubkey
+	fun
+	0x3::validator
+replace_pq_pubkey
+	fun
+	0x3::validator
+validate_pq_pubkey
+	fun
+	0x3::validator
 effectuate_staged_metadata
+	public(package) fun
+	0x3::validator
+effectuate_staged_pq_pubkeys
 	public(package) fun
 	0x3::validator
 validate_metadata
@@ -848,6 +887,9 @@ ValidatorLeaveEvent
 	public struct
 	0x3::validator_set
 VotingPowerAdmissionStartEpochKey
+	public struct
+	0x3::validator_set
+RegisteredPqPubkey
 	public struct
 	0x3::validator_set
 new
@@ -963,6 +1005,18 @@ pending_validator
 	0x3::validator_set
 pending_validator_mut
 	public(package) fun
+	0x3::validator_set
+update_validator_next_epoch_pq_pubkey
+	public(package) fun
+	0x3::validator_set
+update_candidate_validator_pq_pubkey
+	public(package) fun
+	0x3::validator_set
+register_pq_pubkey
+	fun
+	0x3::validator_set
+unregister_pq_pubkey
+	fun
 	0x3::validator_set
 candidate_validator
 	public(package) fun
@@ -1981,6 +2035,15 @@ new_treasury_cap
 allow_global_pause
 	public(package) fun
 	0x2::coin
+destroy_deny_cap_v2
+	public(package) fun
+	0x2::coin
+deny_list_v2_mark_migrated
+	public(package) fun
+	0x2::coin
+unmigrated_deny_list_v2_key
+	fun
+	0x2::coin
 new_coin_metadata
 	public(package) fun
 	0x2::coin
@@ -2047,6 +2110,9 @@ claim_metadata_cap
 make_regulated
 	public fun
 	0x2::coin_registry
+make_compliance_regulated
+	public fun
+	0x2::coin_registry
 make_supply_fixed_init
 	public fun
 	0x2::coin_registry
@@ -2102,6 +2168,9 @@ migrate_regulated_state_by_metadata
 	public fun
 	0x2::coin_registry
 migrate_regulated_state_by_cap
+	public fun
+	0x2::coin_registry
+migrate_to_compliance_cap
 	public fun
 	0x2::coin_registry
 borrow_legacy_metadata
@@ -2164,6 +2233,120 @@ to_legacy_metadata
 create
 	fun
 	0x2::coin_registry
+FreezeList
+	public struct
+	0x2::coin_regulation
+ComplianceCap
+	public struct
+	0x2::coin_regulation
+SeizeAuth
+	public struct
+	0x2::coin_regulation
+CoinTypeKey
+	public struct
+	0x2::coin_regulation
+CoinTypeState
+	public struct
+	0x2::coin_regulation
+FrozenAddressKey
+	public struct
+	0x2::coin_regulation
+FrozenAddressState
+	public struct
+	0x2::coin_regulation
+FreezeCountKey
+	public struct
+	0x2::coin_regulation
+AddressFrozen
+	public struct
+	0x2::coin_regulation
+AddressUnfrozen
+	public struct
+	0x2::coin_regulation
+AddressPermanentlyFrozen
+	public struct
+	0x2::coin_regulation
+SeizeAuthIssued
+	public struct
+	0x2::coin_regulation
+SeizeAuthDestroyed
+	public struct
+	0x2::coin_regulation
+CoinTypePaused
+	public struct
+	0x2::coin_regulation
+CoinTypeUnpaused
+	public struct
+	0x2::coin_regulation
+DenyCapMigrated
+	public struct
+	0x2::coin_regulation
+UnfreezeLock
+	public enum
+	0x2::coin_regulation
+freeze_address
+	public fun
+	0x2::coin_regulation
+unfreeze_address
+	public fun
+	0x2::coin_regulation
+permanently_freeze_address
+	public fun
+	0x2::coin_regulation
+issue_seize_auth
+	public fun
+	0x2::coin_regulation
+destroy_seize_auth
+	public fun
+	0x2::coin_regulation
+transfer_seize_auth
+	public fun
+	0x2::coin_regulation
+enable_global_pause
+	public fun
+	0x2::coin_regulation
+disable_global_pause
+	public fun
+	0x2::coin_regulation
+is_frozen
+	public fun
+	0x2::coin_regulation
+is_permanently_frozen
+	public fun
+	0x2::coin_regulation
+is_global_pause_enabled
+	public fun
+	0x2::coin_regulation
+seize_auths
+	public fun
+	0x2::coin_regulation
+compliance_cap_allow_global_pause
+	public fun
+	0x2::coin_regulation
+seize_auth_frozen_address
+	public fun
+	0x2::coin_regulation
+seize_auth_frozen_epoch
+	public fun
+	0x2::coin_regulation
+new_compliance_cap
+	public(package) fun
+	0x2::coin_regulation
+migrate_from_deny_list
+	public(package) fun
+	0x2::coin_regulation
+create
+	fun
+	0x2::coin_regulation
+add_frozen_address
+	fun
+	0x2::coin_regulation
+count_freeze
+	fun
+	0x2::coin_regulation
+coin_type_state_mut_or_add
+	fun
+	0x2::coin_regulation
 Config
 	public struct
 	0x2::config
@@ -2221,6 +2404,9 @@ AddressKey
 GlobalPauseKey
 	public struct
 	0x2::deny_list
+MigratedKey
+	public struct
+	0x2::deny_list
 PerTypeConfigCreated
 	public struct
 	0x2::deny_list
@@ -2249,6 +2435,12 @@ v2_is_global_pause_enabled_current_epoch
 	public(package) fun
 	0x2::deny_list
 v2_is_global_pause_enabled_next_epoch
+	public(package) fun
+	0x2::deny_list
+v2_mark_migrated
+	public(package) fun
+	0x2::deny_list
+v2_is_migrated
 	public(package) fun
 	0x2::deny_list
 migrate_v1_to_v2
@@ -3127,6 +3319,9 @@ address_alias_state
 forwarding_address_registry
 	public(package) fun
 	0x2::object
+freeze_list
+	public(package) fun
+	0x2::object
 uid_as_inner
 	public fun
 	0x2::object
@@ -3556,15 +3751,6 @@ g_div
 g_neg
 	public fun
 	0x2::ristretto255
-RTD
-	public struct
-	0x2::rtd
-new
-	fun
-	0x2::rtd
-transfer
-	public entry fun
-	0x2::rtd
 Permit
 	public struct
 	0x2::scratch
@@ -3628,6 +3814,15 @@ exists_impl
 exists_with_type_impl
 	fun
 	0x2::scratch
+RTD
+	public struct
+	0x2::rtd
+new
+	fun
+	0x2::rtd
+transfer
+	public entry fun
+	0x2::rtd
 Table
 	public struct
 	0x2::table

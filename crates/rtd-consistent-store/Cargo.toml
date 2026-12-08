@@ -28,7 +28,6 @@ rocksdb = { version = "0.22.0", default-features = false, features = ["snappy", 
 scoped-futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rtd-config.workspace = true
 rtd-futures.workspace = true
 rtd-indexer-alt-framework = { workspace = true, default-features = false }
 rtd-indexer-alt-framework-store-traits.workspace = true

@@ -1,7 +1,7 @@
 // Copyright (c) LinkU Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::stake_with_validator;
+use crate::rpc::stake_with_validator;
 use rtd_macros::sim_test;
 use rtd_rpc::field::FieldMask;
 use rtd_rpc::field::FieldMaskUtil;

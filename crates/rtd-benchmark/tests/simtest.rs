@@ -182,6 +182,25 @@ mod test {
         test_simulated_load(test_cluster, 15).await;
     }
 
+    // Every commit reserves randomness, as in production when commits are at least
+    // random_beacon_min_round_interval_ms apart, so the checkpoint queue drains only through
+    // the forced flush in CheckpointQueue::push_commit. Restarts replay from drained commits.
+    #[sim_test(config = "test_config()")]
+    async fn test_simulated_load_randomness_every_commit() {
+        rtd_protocol_config::ProtocolConfig::poison_get_for_min_version();
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_random_beacon_min_round_interval_ms_for_testing(1);
+            config
+        });
+        let test_cluster = build_test_cluster(4, 20_000, 1).await;
+        let node_restarter = test_cluster
+            .random_node_restarter()
+            .with_kill_interval_secs(5, 15)
+            .with_restart_delay_secs(1, 10);
+        node_restarter.run();
+        test_simulated_load(test_cluster, 60).await;
+    }
+
     /// Runs the large-transaction workload in isolation and asserts it generates load.
     #[sim_test(config = "test_config()")]
     async fn test_simulated_load_large_transaction() {
@@ -725,6 +744,7 @@ mod test {
             dry_run: false,
             ..Default::default()
         };
+        ProtocolConfig::enable_small_checkpoint_tx_limits_in_tests();
         let network_config = ConfigBuilder::new_with_temp_dir()
             .committee_size(NonZeroUsize::new(4).unwrap())
             .with_policy_config(Some(policy_config))
@@ -1087,13 +1107,10 @@ mod test {
         test_simulated_load(test_cluster, 60).await
     }
 
-    #[sim_test(config = "test_config()")]
-    async fn test_backpressure() {
-        rtd_protocol_config::ProtocolConfig::poison_get_for_min_version();
-
+    async fn build_backpressure_test_cluster(epoch_duration_ms: u64) -> Arc<TestCluster> {
         let mut cache_config: ExecutionCacheConfig = Default::default();
         // make sure we don't halt even with absurdly low backpressure threshold
-        // To validate this, change backpressure::Watermarks::is_backpressure_suppressed() to
+        // To validate this, change backpressure::Watermarks::should_suppress_backpressure() to
         // always return false and verify the test fails.
         match &mut cache_config {
             ExecutionCacheConfig::WritebackCache {
@@ -1109,7 +1126,7 @@ mod test {
             _ => panic!(),
         }
 
-        let test_cluster = init_test_cluster_builder(4, 10000)
+        init_test_cluster_builder_without_small_checkpoints(4, epoch_duration_ms)
             .with_authority_overload_config(AuthorityOverloadConfig {
                 // Disable system overload checks for the test - during tests with crashes,
                 // it is possible for overload protection to trigger due to validators
@@ -1123,8 +1140,15 @@ mod test {
             .with_execution_cache_config(cache_config)
             .build()
             .await
-            .into();
+            .into()
+    }
 
+    #[sim_test(config = "test_config()")]
+    async fn test_backpressure() {
+        rtd_protocol_config::ProtocolConfig::poison_get_for_min_version();
+
+        ProtocolConfig::enable_small_checkpoint_tx_limits_in_tests();
+        let test_cluster = build_backpressure_test_cluster(10000).await;
         test_simulated_load(test_cluster, 60).await;
     }
 
@@ -1242,6 +1266,17 @@ mod test {
     };
 
     fn init_test_cluster_builder(
+        default_num_validators: usize,
+        default_epoch_duration_ms: u64,
+    ) -> TestClusterBuilder {
+        ProtocolConfig::enable_small_checkpoint_tx_limits_in_tests();
+        init_test_cluster_builder_without_small_checkpoints(
+            default_num_validators,
+            default_epoch_duration_ms,
+        )
+    }
+
+    fn init_test_cluster_builder_without_small_checkpoints(
         default_num_validators: usize,
         default_epoch_duration_ms: u64,
     ) -> TestClusterBuilder {

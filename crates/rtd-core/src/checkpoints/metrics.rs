@@ -14,25 +14,6 @@ use std::sync::Arc;
 pub struct CheckpointMetrics {
     pub last_certified_checkpoint: IntGauge,
     pub last_constructed_checkpoint: IntGauge,
-    /// Seconds spent replaying consensus commits before checkpoint building resumed.
-    pub replay_seconds: IntGauge,
-    /// Consensus commits replayed after this process resumed from the recovery manifest.
-    pub replay_commits: IntGauge,
-    /// Seconds from process start until the first checkpoint above the recovery boundary was built,
-    /// i.e. how long recovery took to produce forward progress. Bounded by the backlog accumulated
-    /// while the node was down, not by chain length.
-    pub recovery_catchup_seconds: IntGauge,
-    /// Number of pending checkpoints the builder had to reconstruct during recovery.
-    pub rebuilt_pending_checkpoints: IntGauge,
-    /// Distance between the last constructed checkpoint and the executed-checkpoint watermark.
-    /// A steady non-zero value means checkpoints are being built but not yet executed.
-    pub watermark_lag: IntGauge,
-    /// Total checkpoints certified. Must keep increasing even when execution stalls, which is the
-    /// regression signal that throttling did not starve consensus certification.
-    pub checkpoint_certified_total: IntCounter,
-    /// Shared-object inputs skipped during catch-up because their claimed version was already
-    /// consumed. Must be 0 in steady state.
-    pub catch_up_skipped_stale_inputs: IntCounter,
     pub checkpoint_errors: IntCounter,
     pub transactions_included_in_checkpoint: IntCounter,
     pub checkpoint_roots_count: IntCounter,
@@ -70,48 +51,6 @@ impl CheckpointMetrics {
             last_certified_checkpoint: register_int_gauge_with_registry!(
                 "last_certified_checkpoint",
                 "Last certified checkpoint",
-                registry
-            )
-            .unwrap(),
-            replay_commits: register_int_gauge_with_registry!(
-                "replay_commits",
-                "Consensus commits replayed after resuming from the recovery manifest",
-                registry
-            )
-            .unwrap(),
-            recovery_catchup_seconds: register_int_gauge_with_registry!(
-                "recovery_catchup_seconds",
-                "Seconds from startup until the first checkpoint above the recovery boundary",
-                registry
-            )
-            .unwrap(),
-            replay_seconds: register_int_gauge_with_registry!(
-                "replay_seconds",
-                "Seconds spent replaying consensus commits before checkpoint building resumed",
-                registry
-            )
-            .unwrap(),
-            rebuilt_pending_checkpoints: register_int_gauge_with_registry!(
-                "rebuilt_pending_checkpoints",
-                "Pending checkpoints reconstructed during recovery",
-                registry
-            )
-            .unwrap(),
-            watermark_lag: register_int_gauge_with_registry!(
-                "watermark_lag",
-                "Distance between the last constructed and last executed checkpoint",
-                registry
-            )
-            .unwrap(),
-            checkpoint_certified_total: register_int_counter_with_registry!(
-                "checkpoint_certified_total",
-                "Total checkpoints certified",
-                registry
-            )
-            .unwrap(),
-            catch_up_skipped_stale_inputs: register_int_counter_with_registry!(
-                "catch_up_skipped_stale_inputs",
-                "Shared-object inputs skipped during catch-up because their version was consumed",
                 registry
             )
             .unwrap(),

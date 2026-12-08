@@ -8,11 +8,13 @@
 //! them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use linku_common::ZipDebugEqIteratorExt;
 use move_core_types::language_storage::StructTag;
+use linku_common::ZipDebugEqIteratorExt;
 use rtd_kvstore::{CheckpointData, TransactionData};
 use rtd_rpc::field::FieldMaskTree;
+use rtd_rpc::field::MessageFields;
 use rtd_rpc::merge::Merge;
 use rtd_rpc::proto::rtd::rpc::v2::{
     Checkpoint, Event, ExecutedTransaction, Object as ProtoObject, ObjectSet as ProtoObjectSet,
@@ -22,12 +24,14 @@ use rtd_rpc_api::RpcError;
 use rtd_rpc_api::proto::timestamp_ms_to_proto;
 use rtd_types::TypeTag;
 use rtd_types::base_types::ObjectID;
-use rtd_types::crypto::{Ed25519RtdSignature, RtdSignatureInner, Signature, ToFromBytes};
+use rtd_types::base_types::SequenceNumber;
+use rtd_types::full_checkpoint_content::Checkpoint as FullCheckpoint;
+use rtd_types::full_checkpoint_content::ExecutedTransaction as FullExecutedTransaction;
+use rtd_types::full_checkpoint_content::ObjectSet;
+use rtd_types::messages_checkpoint::CertifiedCheckpointSummary;
 use rtd_types::object::Object;
 use rtd_types::object::rpc_visitor::proto::ProtoVisitor;
-use rtd_types::signature::GenericSignature;
 use rtd_types::storage::ObjectKey;
-use rtd_types::transaction::TransactionData as RtdTransactionData;
 use tracing::warn;
 
 use crate::PackageResolver;
@@ -37,67 +41,64 @@ use crate::resolve::compute_object_keys;
 /// Maximum size in bytes for JSON-rendered Move values (1 MiB).
 const MAX_JSON_MOVE_VALUE_SIZE: usize = 1024 * 1024;
 
-/// Full Node's transaction store keeps the all-zero sender signature created
-/// by `VerifiedTransaction::new_system_transaction`. Raw checkpoint contents
-/// intentionally carry no user signatures for system transactions. Preserve
-/// the raw HBase row and reconstruct that Full Node response-only placeholder.
-fn fullnode_signatures(
-    transaction: &RtdTransactionData,
-    mut signatures: Vec<GenericSignature>,
-) -> Vec<GenericSignature> {
-    if signatures.is_empty() && transaction.as_v1().kind.is_system_tx() {
-        signatures.push(GenericSignature::Signature(Signature::Ed25519RtdSignature(
-            Ed25519RtdSignature::from_bytes(&[0; Ed25519RtdSignature::LENGTH])
-                .expect("all-zero system signature has a fixed valid length"),
-        )));
-    }
-    signatures
-}
-
 /// Render a Move value as JSON using the package resolver for type layout.
 pub(crate) async fn render_json(
     resolver: &PackageResolver,
     struct_tag: &StructTag,
     contents: &[u8],
-) -> Result<prost_types::Value, RpcError> {
+) -> Option<prost_types::Value> {
     let type_tag = TypeTag::Struct(Box::new(struct_tag.clone()));
-    let layout = resolver.type_layout(type_tag).await.map_err(|error| {
-        RpcError::new(
-            tonic::Code::Unavailable,
-            format!("JSON type layout unavailable: {error}"),
-        )
-    })?;
+    let layout = resolver.type_layout(type_tag).await.ok()?;
     ProtoVisitor::new(MAX_JSON_MOVE_VALUE_SIZE)
         .deserialize_value(contents, &layout)
-        .map_err(|error| {
-            let code = match &error {
-                rtd_types::object::rpc_visitor::Error::Meter(_) => tonic::Code::ResourceExhausted,
-                _ => tonic::Code::DataLoss,
-            };
-            RpcError::new(code, format!("Unable to render requested JSON: {error}"))
-        })
+        .ok()
 }
 
 pub(crate) async fn object_to_response(
     source: &rtd_types::object::Object,
     mask: &FieldMaskTree,
     resolver: &PackageResolver,
-) -> Result<ProtoObject, RpcError> {
+) -> ProtoObject {
     let mut message = ProtoObject::default();
     if mask.contains(ProtoObject::JSON_FIELD)
         && let Some(move_object) = source.data.try_as_move()
     {
-        message.json = Some(Box::new(
-            render_json(
-                resolver,
-                &move_object.type_().clone().into(),
-                move_object.contents(),
-            )
-            .await?,
-        ));
+        message.json = render_json(
+            resolver,
+            &move_object.type_().clone().into(),
+            move_object.contents(),
+        )
+        .await
+        .map(Box::new);
     }
     message.merge(source, mask);
-    Ok(message)
+    message
+}
+
+/// Whether `mask` asks for no `Object` field beyond `object_id` and `version`, which is all an
+/// `object_versions_by_checkpoint` row or an `objects` row key provides, and `display`, which
+/// kv-rpc does not render. Every other field, including `digest` (a hash of the object's
+/// contents), needs the object itself.
+pub(crate) fn needs_only_object_id_and_version(mask: &FieldMaskTree) -> bool {
+    ProtoObject::FIELDS.iter().all(|field| {
+        field.name == ProtoObject::OBJECT_ID_FIELD.name
+            || field.name == ProtoObject::VERSION_FIELD.name
+            || field.name == ProtoObject::DISPLAY_FIELD.name
+            || !mask.contains(field.name)
+    })
+}
+
+/// Render an object known only by its id and version, as [`object_to_response`] would render
+/// it under a mask that [`needs_only_object_id_and_version`]. Like the `Merge` of an object's
+/// data, it sets `object_id` and `version` whether or not the mask names them.
+pub(crate) fn object_version_to_response(
+    object_id: ObjectID,
+    version: SequenceNumber,
+) -> ProtoObject {
+    let mut message = ProtoObject::default();
+    message.object_id = Some(object_id.to_canonical_string(true));
+    message.version = Some(version.value());
+    message
 }
 
 /// Render a summary-only `CheckpointData` into the proto `Checkpoint` (the fast
@@ -129,46 +130,94 @@ pub(crate) fn checkpoint_to_response(
     Ok(message)
 }
 
-/// Render nested checkpoint fields through the same resolver and masks as point queries.
-/// Every object map belongs to one checkpoint; sorting keeps its public ObjectSet canonical.
-pub(crate) async fn render_full_checkpoint(
+/// Build the full proto `Checkpoint` (summary + signatures + contents +
+/// transactions + objects) from resolved BigTable data. `objects` must contain
+/// exactly the objects referenced by this checkpoint's transactions — the whole
+/// map is folded into the rendered `ObjectSet`. Takes the `ObjectMap` by value
+/// so objects can be moved into the `ObjectSet` when the map is uniquely owned
+/// (the common case: one map per checkpoint); a shared map falls back to a clone.
+pub(crate) fn render_full_checkpoint(
     checkpoint: CheckpointData,
     txs: Vec<TransactionData>,
     objects: ObjectMap,
     read_mask: &FieldMaskTree,
-    resolver: &PackageResolver,
 ) -> Result<Checkpoint, RpcError> {
     let summary = checkpoint
         .summary
-        .as_ref()
-        .ok_or_else(|| RpcError::new(tonic::Code::Unavailable, "checkpoint summary missing"))?;
-    let height = summary.sequence_number;
-    let timestamp = summary.timestamp_ms;
-    let mut message = checkpoint_to_response(checkpoint, read_mask)?;
-    if let Some(mask) = read_mask.subtree(Checkpoint::TRANSACTIONS_FIELD.name) {
-        for tx in txs {
-            if tx.checkpoint_number != height || tx.timestamp != timestamp {
-                return Err(RpcError::new(
-                    tonic::Code::DataLoss,
-                    "Checkpoint transaction metadata mismatch",
-                ));
+        .ok_or_else(|| RpcError::new(tonic::Code::Internal, "checkpoint summary column missing"))?;
+    let cp_seq = summary.sequence_number;
+    let signatures = checkpoint.signatures.ok_or_else(|| {
+        RpcError::new(
+            tonic::Code::Internal,
+            format!("checkpoint {cp_seq} signatures column missing"),
+        )
+    })?;
+    let contents = checkpoint.contents.ok_or_else(|| {
+        RpcError::new(
+            tonic::Code::Internal,
+            format!("checkpoint {cp_seq} contents column missing"),
+        )
+    })?;
+    let include_balance_changes = read_mask
+        .subtree(Checkpoint::TRANSACTIONS_FIELD.name)
+        .is_some_and(|mask| mask.contains(ExecutedTransaction::BALANCE_CHANGES_FIELD.name));
+    let mut transaction_balance_changes =
+        include_balance_changes.then(|| Vec::with_capacity(txs.len()));
+
+    let executed_transactions = txs
+        .into_iter()
+        .map(|tx| {
+            let transaction = tx.transaction_data.ok_or_else(|| {
+                RpcError::new(
+                    tonic::Code::Internal,
+                    format!("transaction {} data column missing", tx.digest),
+                )
+            })?;
+            let effects = tx.effects.ok_or_else(|| {
+                RpcError::new(
+                    tonic::Code::Internal,
+                    format!("transaction {} effects column missing", tx.digest),
+                )
+            })?;
+            if let Some(transaction_balance_changes) = transaction_balance_changes.as_mut() {
+                transaction_balance_changes.push(tx.balance_changes);
             }
-            message
-                .transactions
-                .push(transaction_to_response(tx, &mask, &objects, resolver).await?);
-        }
+            Ok::<_, RpcError>(FullExecutedTransaction {
+                transaction,
+                signatures: tx.signatures.unwrap_or_default(),
+                effects,
+                events: tx.events,
+                unchanged_loaded_runtime_objects: tx.unchanged_loaded_runtime_objects,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut object_set = ObjectSet::default();
+    // The map is uniquely owned per checkpoint, so move each `Object` into the
+    // set rather than deep-cloning it; a shared map (refcount > 1) falls back
+    // to a one-time clone.
+    let objects = Arc::try_unwrap(objects).unwrap_or_else(|arc| (*arc).clone());
+    for (_, obj) in objects {
+        object_set.insert(obj);
     }
-    if let Some(mask) = read_mask
-        .subtree(Checkpoint::OBJECTS_FIELD.name)
-        .and_then(|mask| mask.subtree(ProtoObjectSet::OBJECTS_FIELD.name))
-    {
-        let mut ordered: Vec<_> = objects.iter().collect();
-        ordered.sort_by_key(|(key, _)| **key);
-        let mut rendered = Vec::with_capacity(ordered.len());
-        for (_, object) in ordered {
-            rendered.push(object_to_response(object, &mask, resolver).await?);
+
+    let full_checkpoint = FullCheckpoint {
+        summary: CertifiedCheckpointSummary::new_from_data_and_sig(summary, signatures),
+        contents,
+        transactions: executed_transactions,
+        object_set,
+    };
+
+    let mut message = Checkpoint::default();
+    message.merge(&full_checkpoint, read_mask);
+    if let Some(transaction_balance_changes) = transaction_balance_changes {
+        for (transaction, balance_changes) in message
+            .transactions
+            .iter_mut()
+            .zip_debug_eq(transaction_balance_changes)
+        {
+            transaction.balance_changes = balance_changes.into_iter().map(Into::into).collect();
         }
-        message.objects = Some(ProtoObjectSet::default().with_objects(rendered));
     }
     Ok(message)
 }
@@ -211,25 +260,15 @@ pub(crate) async fn transaction_to_response(
     }
 
     if let Some(submask) = mask.subtree(ExecutedTransaction::TRANSACTION_FIELD.name)
-        && let Some(tx_data) = source.transaction_data.as_ref()
+        && let Some(tx_data) = source.transaction_data
     {
-        message.transaction = Some(Transaction::merge_from(tx_data, &submask));
+        message.transaction = Some(Transaction::merge_from(&tx_data, &submask));
     }
 
-    if let Some(submask) = mask.subtree(ExecutedTransaction::SIGNATURES_FIELD.name) {
-        let tx_data = source.transaction_data.as_ref().ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!("transaction {digest} data column missing for signatures"),
-            )
-        })?;
-        let sigs = source.signatures.ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!("transaction {digest} signatures column missing"),
-            )
-        })?;
-        message.signatures = fullnode_signatures(tx_data, sigs)
+    if let Some(submask) = mask.subtree(ExecutedTransaction::SIGNATURES_FIELD.name)
+        && let Some(sigs) = source.signatures
+    {
+        message.signatures = sigs
             .into_iter()
             .map(|signature| UserSignature::merge_from(&signature, &submask))
             .collect();
@@ -290,9 +329,9 @@ pub(crate) async fn transaction_to_response(
             for (proto_event, rtd_event) in
                 proto_events.events.iter_mut().zip_debug_eq(&events.data)
             {
-                proto_event.json = Some(Box::new(
-                    render_json(resolver, &rtd_event.type_, &rtd_event.contents).await?,
-                ));
+                proto_event.json = render_json(resolver, &rtd_event.type_, &rtd_event.contents)
+                    .await
+                    .map(Box::new);
             }
         }
     }
@@ -317,7 +356,7 @@ pub(crate) async fn transaction_to_response(
                     format!("unable to fetch object {object_key:?} for transaction {digest}"),
                 )
             })?;
-            rendered_objects.push(object_to_response(object, &object_mask, resolver).await?);
+            rendered_objects.push(object_to_response(object, &object_mask, resolver).await);
         }
         message.objects = Some(ProtoObjectSet::default().with_objects(rendered_objects));
     }
@@ -338,6 +377,7 @@ fn object_type_to_string(object_type: rtd_types::base_types::ObjectType) -> Stri
 mod tests {
     use super::*;
     use move_core_types::account_address::AccountAddress;
+    use std::sync::Arc;
     use rtd_kvstore::TransactionData as KvTransactionData;
     use rtd_package_resolver::{Package, PackageStore, Resolver};
     use rtd_rpc::field::{FieldMask, FieldMaskUtil};
@@ -352,10 +392,9 @@ mod tests {
     use rtd_types::storage::ObjectKey;
     use rtd_types::transaction::{
         Command, ProgrammableMoveCall, SenderSignedData, Transaction,
-        TransactionData as RtdTransactionData, TransactionKind, VerifiedTransaction,
+        TransactionData as RtdTransactionData, TransactionKind,
     };
     use rtd_types::type_input::{StructInput, TypeInput};
-    use std::sync::Arc;
 
     use crate::v2::test_utils::{
         assert_identity_only_object_mask, canonical_transaction_object_keys, kv_transaction_data,
@@ -382,99 +421,19 @@ mod tests {
         (*tx.digest(), data)
     }
 
-    #[test]
-    fn system_placeholder_matches_fullnode_without_changing_user_signatures() {
-        let genesis = VerifiedTransaction::new_genesis_transaction(vec![]).into_inner();
-        let genesis_data = genesis.transaction_data();
-        let expected = genesis.tx_signatures().to_vec();
-        assert_eq!(expected.len(), 1);
-        assert_eq!(fullnode_signatures(genesis_data, vec![]), expected);
-        assert_eq!(
-            fullnode_signatures(genesis_data, expected.clone()),
-            expected
-        );
-
-        let (_, user_data) = test_tx_data();
-        assert!(fullnode_signatures(&user_data, vec![]).is_empty());
-    }
-
-    struct FrameworkPackageStore;
+    /// Empty package store for tests that don't exercise JSON rendering.
+    struct EmptyPackageStore;
 
     #[async_trait::async_trait]
-    impl PackageStore for FrameworkPackageStore {
+    impl PackageStore for EmptyPackageStore {
         async fn fetch(&self, id: AccountAddress) -> rtd_package_resolver::Result<Arc<Package>> {
-            let object = crate::v2::test_utils::framework_objects_for_json_tests()
-                .into_iter()
-                .find(|object| AccountAddress::from(object.id()) == id)
-                .ok_or(rtd_package_resolver::error::Error::PackageNotFound(id))?;
-            Ok(Arc::new(Package::read_from_object(&object)?))
+            Err(rtd_package_resolver::error::Error::PackageNotFound(id))
         }
     }
 
     fn test_resolver() -> PackageResolver {
-        let store: Arc<dyn PackageStore> = Arc::new(FrameworkPackageStore);
+        let store: Arc<dyn PackageStore> = Arc::new(EmptyPackageStore);
         Arc::new(Resolver::new(store))
-    }
-
-    #[tokio::test]
-    async fn requested_json_rejects_missing_layout_and_corrupt_contents() {
-        let resolver = test_resolver();
-        let missing: StructTag = "0x42::missing::Value".parse().unwrap();
-        let error = render_json(&resolver, &missing, &[]).await.unwrap_err();
-        assert_eq!(tonic::Status::from(error).code(), tonic::Code::Unavailable);
-        let tag: StructTag = "0x1::string::String".parse().unwrap();
-        let error = render_json(&resolver, &tag, &[]).await.unwrap_err();
-        assert_eq!(tonic::Status::from(error).code(), tonic::Code::DataLoss);
-        let valid = bcs::to_bytes(&"recovered".as_bytes()).unwrap();
-        assert!(render_json(&resolver, &tag, &valid).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn checkpoint_rejects_mismatched_transaction_metadata() {
-        let checkpoint = two_transaction_object_checkpoint();
-        let data = CheckpointData {
-            summary: Some(checkpoint.summary.data().clone()),
-            signatures: Some(checkpoint.summary.auth_sig().clone()),
-            contents: Some(checkpoint.contents.clone()),
-        };
-        let mut tx = kv_transaction_data(&checkpoint, 0);
-        tx.checkpoint_number += 1;
-        let mask = FieldMaskTree::from(FieldMask::from_paths(["transactions.digest"]));
-        let error = render_full_checkpoint(
-            data.clone(),
-            vec![tx],
-            Arc::new(HashMap::new()),
-            &mask,
-            &test_resolver(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(tonic::Status::from(error).code(), tonic::Code::DataLoss);
-        let mut tx = kv_transaction_data(&checkpoint, 0);
-        tx.timestamp += 1;
-        let error = render_full_checkpoint(
-            data,
-            vec![tx],
-            Arc::new(HashMap::new()),
-            &mask,
-            &test_resolver(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(tonic::Status::from(error).code(), tonic::Code::DataLoss);
-    }
-
-    #[tokio::test]
-    async fn requested_json_reports_size_limit() {
-        let tag: StructTag = "0x1::string::String".parse().unwrap();
-        let bytes = bcs::to_bytes(&vec![b'x'; MAX_JSON_MOVE_VALUE_SIZE + 1]).unwrap();
-        let error = render_json(&test_resolver(), &tag, &bytes)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            tonic::Status::from(error).code(),
-            tonic::Code::ResourceExhausted
-        );
     }
 
     #[tokio::test]

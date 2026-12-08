@@ -24,17 +24,16 @@ edition = "2024" # we do not bump the edition just for package system changes
 
 [environments]
 # the [environments] section contains entries mapping names to chain IDs
-# The IDs below are synthetic examples, not public network IDs.
-#  mainnet = "01020304"
-#  testnet = "05060708"
+#  mainnet = "35834a8a"
+#  testnet = "4c78adac"
 # but these two environments (mainnet and testnet) are added implicitly, so in
 # most cases the `[environments]` section is not needed
 #
 # one potential use for additional environments is if you want to maintain
 # multiple deployments on the same network; you could then use
 # [dep-replacements] to have different dependencies for the different deployments
-testnet_alpha = "05060708"
-testnet_beta  = "05060708"
+testnet_alpha = "4c78adac"
+testnet_beta  = "4c78adac"
 
 [dependencies]
 foo_1 = {
@@ -157,7 +156,7 @@ deps.rtd = "Rtd"
 
 [published.mainnet] # metadata from most recent publish to mainnet
 # generic move fields:
-chain-id = "01020304" # used to ensure the chain ID is consistent
+chain-id = "35834a8a" # used to ensure the chain ID is consistent
 published-at = "..."
 original-id  = "..."
 version = "3"
@@ -168,7 +167,7 @@ build-config = { ... }
 toolchain-version = "..."
 
 [published.testnet] # metadata from most recent publish to testnet
-chain-id = "05060708"
+chain-id = "4c78adac"
 published-at = "..."
 original-id = "..."
 version = "5"

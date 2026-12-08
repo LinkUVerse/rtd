@@ -21,6 +21,16 @@ BINARY_SUFFIXES = {
 }
 
 
+# Upstream repositories the project depends on but does not fork: rewriting their owner turns a
+# working git dependency into a 404.
+VENDOR_URLS = ("github.com/mystenlabs/tidehunter",)
+
+
+def _keep_vendor(url_text: str) -> bool:
+    lowered = url_text.lower()
+    return any(v in lowered for v in VENDOR_URLS)
+
+
 def rename_text(value: str) -> str:
     for old, new in (
         ("MystenLabs", "LinkUVerse"),
@@ -44,7 +54,11 @@ def rename_text(value: str) -> str:
 
 
 def main(root: Path) -> int:
-    names = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).split(b"\0")
+    # Include untracked (but not ignored) files: an upstream refresh imports files git has never
+    # seen, and ls-files alone would silently skip every one of them.
+    names = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root
+    ).split(b"\0")
     changed = skipped_binary = 0
     for raw in names:
         if not raw:
@@ -65,6 +79,8 @@ def main(root: Path) -> int:
             skipped_binary += 1
             continue
         updated = rename_text(original)
+        if _keep_vendor(original):
+            updated = original
         if updated != original:
             path.write_bytes(updated.encode("utf-8"))
             changed += 1

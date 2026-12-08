@@ -47,7 +47,8 @@ use rtd_indexer_alt_reader::fullnode_client::FullnodeArgs;
 use rtd_indexer_alt_reader::fullnode_client::FullnodeClient;
 use rtd_indexer_alt_reader::kv_loader::KvArgs;
 use rtd_indexer_alt_reader::kv_loader::KvLoader;
-use rtd_indexer_alt_reader::package_resolver::DbPackageStore;
+use rtd_indexer_alt_reader::monotonic_read::CheckpointFloor;
+use rtd_indexer_alt_reader::package_resolver::GrpcPackageStore;
 use rtd_indexer_alt_reader::package_resolver::PackageCache;
 use rtd_indexer_alt_reader::pg_reader::PgReader;
 use rtd_indexer_alt_reader::pg_reader::db::DbArgs;
@@ -68,6 +69,7 @@ use task::watermark::WatermarksLock;
 use throttle::Throttle;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tonic::metadata::MetadataValue;
 use tower_http::catch_panic;
 use tower_http::cors;
 use tracing::info;
@@ -82,20 +84,19 @@ use crate::extensions::logging::Logging;
 use crate::extensions::logging::Session;
 use crate::metrics::RpcMetrics;
 use crate::metrics::SubscriptionMetrics;
+use crate::middleware::client_protocol_version::ClientProtocolVersion;
 use crate::middleware::version::Version;
 
 const GRAPHQL_PATH: &str = "/graphql";
 const GRAPHQL_SUBSCRIPTIONS_PATH: &str = "/graphql/subscriptions";
 const HEALTH_PATH: &str = "/graphql/health";
 
-mod admission;
 mod api;
-mod publication_guard;
 pub use crate::api::scalars::cursor::JsonCursor;
 pub use crate::api::types::checkpoint::CCheckpoint;
 pub use crate::api::types::checkpoint::CheckpointToken;
 pub use crate::api::types::event::CEvent;
-pub use crate::api::types::event::EventCursor;
+pub use crate::api::types::ledger_cursor::Point;
 pub use crate::api::types::transaction::CTransaction;
 pub mod args;
 pub mod config;
@@ -350,38 +351,39 @@ pub async fn start_rpc(
     let consistent_reader =
         ConsistentReader::new(Some("graphql_consistent"), consistent_reader_args, registry).await?;
 
+    // The highest ledger checkpoint the watermark task has published. The ledger reader stamps it
+    // on its requests, so a load-balanced kv-rpc replica never answers from an older view than
+    // the one the rest of GraphQL is working from.
+    let ledger_grpc_floor = CheckpointFloor::default();
+
     let ledger_grpc_reader = kv_args
         .ledger_grpc_reader(
             Some("graphql_ledger_grpc"),
             registry,
             Some(config.limits.max_batch_get_transactions as usize),
             Some(config.limits.max_batch_get_objects as usize),
+            config.limits.ledger_grpc_num_connections,
+            Some(ledger_grpc_floor.clone()),
         )
-        .await?;
-
-    let alpha_ledger_grpc_reader = kv_args
-        .alpha_ledger_grpc_reader(Some("graphql_alpha_ledger_grpc"), registry)
-        .await?;
+        .await?
+        .context("--ledger-grpc-url must be configured")?;
 
     let pg_reader =
         PgReader::new(Some("graphql_db"), database_url.clone(), db_args, registry).await?;
 
     let pg_loader = Arc::new(pg_reader.as_data_loader());
 
-    let kv_loader = KvLoader::new(
-        ledger_grpc_reader
-            .clone()
-            .context("--ledger-grpc-url must be configured")?,
-    );
+    let kv_loader = KvLoader::new(ledger_grpc_reader.clone());
 
-    let package_store = Arc::new(PackageCache::new(DbPackageStore::new(pg_loader.clone())));
+    // Package resolution reads packages from the ledger gRPC service (kv-rpc or fullnode).
+    let package_store = Arc::new(PackageCache::new(GrpcPackageStore::new(
+        &ledger_grpc_reader,
+    )));
 
     let system_package_task = SystemPackageTask::new(
         system_package_task_args,
-        ledger_grpc_reader
-            .clone()
-            .context("--ledger-grpc-url must be configured")?,
-        rtd_indexer_alt_reader::monotonic_read::CheckpointFloor::default(),
+        ledger_grpc_reader.clone(),
+        ledger_grpc_floor.clone(),
         package_store.clone(),
     );
 
@@ -395,26 +397,16 @@ pub async fn start_rpc(
         config.watermark,
         pg_pipelines,
         pg_reader.clone(),
-        ledger_grpc_reader.clone(),
+        Some(ledger_grpc_reader.clone()),
         consistent_reader.clone(),
+        ledger_grpc_floor,
         metrics.clone(),
     );
 
     let subscription_metrics = Arc::new(SubscriptionMetrics::new(registry));
 
-    let publication_guard =
-        publication_guard::PublicationGuard::from_args(&subscription_args, &chain_identifier)
-            .await?;
     let streaming_setup = match subscription_args.checkpoint_stream_url {
         Some(uri) => {
-            let ledger_grpc = ledger_grpc_reader
-                .clone()
-                .context("Ledger gRPC reader is required when streaming is enabled")?;
-
-            alpha_ledger_grpc_reader
-                .as_ref()
-                .context("Alpha ledger gRPC reader is required when streaming is enabled")?;
-
             let streaming_packages = Arc::new(StreamingPackageStore::new(package_store.clone()));
             let streaming_transactions = Arc::new(StreamedTransactionStore::new());
             let streaming_objects = Arc::new(StreamedObjectStore::new());
@@ -426,18 +418,15 @@ pub async fn start_rpc(
                 streaming_transactions.clone(),
                 streaming_objects.clone(),
                 readiness.clone(),
-                ledger_grpc.clone(),
+                ledger_grpc_reader.clone(),
                 watermark_task.watermarks_rx(),
                 subscription_metrics.clone(),
             );
-            let caches = Arc::new(
-                StreamedCaches::new(
-                    streaming_packages,
-                    streaming_transactions,
-                    streaming_objects,
-                )
-                .with_package_loader(pg_loader.clone()),
-            );
+            let caches = Arc::new(StreamedCaches::new(
+                streaming_packages,
+                streaming_transactions,
+                streaming_objects,
+            ));
             // One task flushes every streamed cache once its backing index catches up.
             let eviction_task = StreamedCacheEvictionTask::new(
                 caches.to_evictable(),
@@ -455,8 +444,6 @@ pub async fn start_rpc(
         .route(GRAPHQL_SUBSCRIPTIONS_PATH, post(graphql_subscriptions))
         .route(HEALTH_PATH, get(health::check))
         .layer(watermark_task.watermarks())
-        .layer(kv_loader.clone())
-        .layer(publication_guard)
         .layer(config.health)
         .layer(config.logging)
         .layer(DbProbe(database_url))
@@ -474,18 +461,11 @@ pub async fn start_rpc(
         .data(consistent_reader)
         .data(pg_loader)
         .data(kv_loader)
+        .data(ledger_grpc_reader)
         .data(package_store);
 
-    if let Some(reader) = alpha_ledger_grpc_reader {
-        rpc = rpc.data(reader);
-    }
-
     if let Some(fullnode_client) = fullnode_client {
-        rpc = rpc.data(fullnode_client);
-    }
-
-    if let Some(ledger_grpc_reader) = ledger_grpc_reader.clone() {
-        rpc = rpc.data(ledger_grpc_reader);
+        rpc = rpc.layer(fullnode_client);
     }
 
     let subscriptions_enabled = streaming_setup.is_some();
@@ -504,9 +484,9 @@ pub async fn start_rpc(
     let s_system_package_task = system_package_task.run();
     let s_watermark = watermark_task.run();
 
-    // Bind the query listener while streaming catches up. The subscription handler
-    // keeps the original first-live/package-coverage gate before admitting SSE.
-    let mut subscription_readiness = None;
+    // Spawn the streaming tasks and wait for subscriptions to be ready before
+    // binding the listener, so the schema is only advertised once `ledger_grpc`
+    // has caught up to the first streamed checkpoint.
     let streaming_handles = if let Some((
         stream_task,
         _broadcaster,
@@ -519,22 +499,30 @@ pub async fn start_rpc(
         rpc = rpc.data(caches).data(config.subscription);
         let s_stream = stream_task.run();
         let s_eviction = eviction_task.run();
-        subscription_readiness = Some(readiness.clone());
-        let subscription_broadcast = Arc::new(SubscriptionBroadcast::pending(
-            _broadcaster,
-            readiness,
-            subscription_metrics.clone(),
-        ));
-        rpc = rpc
-            .data(subscription_broadcast)
-            .data(subscription_watermarks_rx)
-            .data(SubscriberLimit::new(max_subscribers));
+        readiness.wait_for_ready().await?;
+        // The broadcast handle is only consumed by the subscription resolvers.
+        {
+            // `first_live_checkpoint` is the first checkpoint the live upstream stream
+            // broadcast, recorded as readiness fires.
+            let first_live_checkpoint = readiness
+                .first_live_checkpoint()
+                .expect("first_live_checkpoint is set before wait_for_ready returns Ok");
+            let subscription_broadcast = Arc::new(SubscriptionBroadcast::new(
+                _broadcaster,
+                first_live_checkpoint,
+                subscription_metrics.clone(),
+            ));
+            rpc = rpc
+                .data(subscription_broadcast)
+                .data(subscription_watermarks_rx)
+                .data(SubscriberLimit::new(max_subscribers));
+        }
         Some((s_stream, s_eviction))
     } else {
         None
     };
 
-    let s_rpc = rpc.layer(subscription_readiness).run().await?;
+    let s_rpc = rpc.run().await?;
 
     let mut service = s_rpc
         .attach(s_chain_id)
@@ -554,29 +542,45 @@ async fn graphql(
     Extension(schema): Extension<Schema<Query, Mutation, Subscription>>,
     Extension(watermark): Extension<WatermarksLock>,
     Extension(logging): Extension<LoggingConfig>,
-    Extension(kv_loader): Extension<KvLoader>,
     TypedHeader(content_length): TypedHeader<ContentLength>,
     show_usage: Option<TypedHeader<ShowUsage>>,
+    client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
     headers: axum::http::HeaderMap,
+    fullnode_client: Option<Extension<FullnodeClient>>,
     request: GraphQLRequest,
 ) -> GraphQLResponse {
-    let current = watermark.read().await.clone();
-    let admitted = match admission::watermarks(&headers, current, &kv_loader).await {
-        Ok(admitted) => admitted,
-        Err(error) => return async_graphql::Response::from_errors(vec![error]).into(),
-    };
     let mut request = request
         .into_inner()
         .data(content_length)
         .data(Session::new(addr).with_client_info(ClientInfo::from_headers(&headers, &logging)))
-        .data(admitted)
+        .data(watermark.read().await.clone())
         .data(rich::Meter::default());
 
     if let Some(TypedHeader(show_usage)) = show_usage {
         request = request.data(show_usage);
     }
 
+    let request = with_fullnode_client(request, fullnode_client, client_protocol_version);
     schema.execute(request).await.into()
+}
+
+fn with_fullnode_client(
+    request: async_graphql::Request,
+    fullnode_client: Option<Extension<FullnodeClient>>,
+    client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
+) -> async_graphql::Request {
+    let Some(Extension(mut client)) = fullnode_client else {
+        return request;
+    };
+
+    if let Some(version) = client_protocol_version
+        .and_then(|TypedHeader(version)| MetadataValue::try_from(version.0.as_bytes()).ok())
+    {
+        client = client.with_client_protocol_version(version);
+    }
+
+    // Request data keeps the forwarded version isolated from other callers sharing the schema.
+    request.data(client)
 }
 
 /// Handler for GET requests on the GraphQL path. Serves the GraphiQL IDE when enabled,
@@ -603,10 +607,8 @@ async fn graphql_subscriptions(
     Extension(SubscriptionsEnabled(subscriptions_enabled)): Extension<SubscriptionsEnabled>,
     Extension(throttle_cfg): Extension<SubscriptionThrottle>,
     Extension(watermark): Extension<WatermarksLock>,
-    Extension(kv_loader): Extension<KvLoader>,
-    Extension(publication_guard): Extension<publication_guard::PublicationGuard>,
-    Extension(readiness): Extension<Option<Arc<SubscriptionReadiness>>>,
-    mut headers: axum::http::HeaderMap,
+    client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
+    fullnode_client: Option<Extension<FullnodeClient>>,
     request: GraphQLRequest,
 ) -> axum::response::Response {
     if !subscriptions_enabled {
@@ -617,69 +619,7 @@ async fn graphql_subscriptions(
             .into_response();
     }
 
-    let mut ceiling = match admission::ceiling(&headers) {
-        Ok(ceiling) => ceiling,
-        Err(error) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                GraphQLResponse::from(async_graphql::Response::from_errors(vec![error])),
-            )
-                .into_response();
-        }
-    };
-    match publication_guard.height(ceiling).await {
-        Ok(Some(height)) if ceiling.is_none() => {
-            headers.insert(
-                "x-rtd-visible-checkpoint",
-                height.to_string().parse().expect("u64 header"),
-            );
-            ceiling = Some(height);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            return (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                GraphQLResponse::from(async_graphql::Response::from_errors(vec![error])),
-            )
-                .into_response();
-        }
-    }
-    let current = watermark.read().await.clone();
-    let watermarks = match admission::watermarks(&headers, current, &kv_loader).await {
-        Ok(watermarks) => watermarks,
-        Err(error) => {
-            return (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                GraphQLResponse::from(async_graphql::Response::from_errors(vec![error])),
-            )
-                .into_response();
-        }
-    };
-    if readiness.as_ref().is_some_and(|r| {
-        ceiling.map_or_else(
-            || !r.is_ready(),
-            |_| !r.is_ready_at(watermarks.high_watermark().checkpoint()),
-        )
-    }) {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            GraphQLResponse::from(async_graphql::Response::from_errors(vec![
-                async_graphql::ServerError::new(
-                    "Subscriptions are waiting for indexed package coverage; retry later",
-                    None,
-                ),
-            ])),
-        )
-            .into_response();
-    }
-
-    let admission =
-        admission::SubscriptionAdmission(ceiling.map(|_| watermarks.high_watermark().checkpoint()));
-    let (follow_tx, follow_rx) =
-        tokio::sync::watch::channel(watermarks.high_watermark().checkpoint());
-    let follow = publication_guard
-        .enabled()
-        .then_some(admission::PublicationFollow(follow_rx));
+    let watermarks = watermark.read().await.clone();
     // Query depth is computed once by the query-limits extension during validation and stashed here,
     // so the throttle can add its depth surcharge to each payload's cost.
     let query_depth = QueryDepth::default();
@@ -688,18 +628,14 @@ async fn graphql_subscriptions(
         .into_inner()
         .data(Session::new(addr))
         .data(watermarks)
-        .data(admission)
-        .data(follow)
         .data(rich::Meter::default())
         .data(query_depth.clone());
 
+    let req = with_fullnode_client(req, fullnode_client, client_protocol_version);
+
     // Pace delivery per subscriber, then serialize each payload into an SSE event.
-    let stream = publication_guard
-        .protect_follow(
-            throttle.wrap(schema.execute_stream(req), query_depth),
-            admission.0,
-            Some(follow_tx),
-        )
+    let stream = throttle
+        .wrap(schema.execute_stream(req), query_depth)
         .map(|response| {
             let payload = serde_json::to_string(&response).unwrap_or_else(|_| "null".into());
             Ok::<_, std::convert::Infallible>(
@@ -733,16 +669,124 @@ mod tests {
     use async_graphql_axum::GraphQLRequest;
     use async_graphql_axum::GraphQLResponse;
     use axum::routing::post;
+    use fastcrypto::encoding::Base64;
+    use fastcrypto::encoding::Encoding;
     use insta::assert_snapshot;
     use reqwest::Client;
-    use rtd_pg_db::temp::get_available_port;
     use serde_json::Value;
     use serde_json::json;
+    use rtd_indexer_alt_reader::fullnode_client::X_RTD_CLIENT_PROTOCOL_VERSION;
+    use rtd_pg_db::temp::get_available_port;
+    use rtd_types::base_types::RtdAddress;
+    use rtd_types::transaction::ProgrammableTransaction;
+    use rtd_types::transaction::TransactionData;
+    use tokio::sync::mpsc;
 
     use crate::error::code;
     use crate::extensions::logging::Session;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_forward_client_protocol_version() {
+        let (sent, mut received) = mpsc::channel(1);
+        let upstream = Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let sent = sent.clone();
+            async move {
+                sent.send(headers).await.unwrap();
+                // Stop before response decoding: these tests only need the outgoing metadata.
+                [
+                    ("content-type", "application/grpc"),
+                    ("grpc-status", "3"),
+                    ("grpc-message", "metadata-recorded"),
+                ]
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fullnode_url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let registry = Registry::new();
+        let fullnode = FullnodeClient::new(
+            None,
+            FullnodeArgs::new(fullnode_url.parse().unwrap()),
+            &registry,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), get_available_port());
+        let watermarks: WatermarksLock = Default::default();
+        let _service = RpcService::new(
+            RpcArgs {
+                rpc_listen_address: address,
+                no_ide: true,
+            },
+            "test",
+            schema(),
+            &registry,
+        )
+        .route(GRAPHQL_PATH, post(super::graphql))
+        .layer(fullnode)
+        .layer(watermarks)
+        .layer(LoggingConfig::default())
+        .run()
+        .await
+        .unwrap();
+
+        let tx = TransactionData::new_programmable(
+            RtdAddress::ZERO,
+            vec![],
+            ProgrammableTransaction {
+                inputs: vec![],
+                commands: vec![],
+            },
+            1,
+            1,
+        );
+        let bcs = Base64::encode(bcs::to_bytes(&tx).unwrap());
+        let queries = [
+            "{ simulateTransaction(transaction: {}) { effects { status } } }".to_owned(),
+            format!(
+                "mutation {{ executeTransaction(transactionDataBcs: \"{bcs}\", signatures: []) {{ effects {{ status }} }} }}"
+            ),
+        ];
+        let client = Client::new();
+        for query in queries {
+            for version in [Some("138"), Some("7"), None, Some("malformed"), None] {
+                let mut request = client
+                    .post(format!("http://{address}{GRAPHQL_PATH}"))
+                    .header("authorization", "do-not-forward")
+                    .json(&json!({ "query": query }));
+                if let Some(version) = version {
+                    request = request.header("X-Rtd-Client-Protocol-Version", version);
+                }
+                let response: Value = request.send().await.unwrap().json().await.unwrap();
+                assert!(
+                    response["errors"][0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("metadata-recorded"),
+                    "{response}"
+                );
+                let headers = tokio::time::timeout(Duration::from_secs(5), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                // Without a caller header, rtd-rpc's client fills in its own version.
+                let sdk_default = rtd_rpc::headers::MAX_PROTOCOL_VERSION.to_string();
+                assert_eq!(
+                    headers
+                        .get(X_RTD_CLIENT_PROTOCOL_VERSION)
+                        .map(|v| v.to_str().unwrap()),
+                    version.or(Some(sdk_default.as_str()))
+                );
+                assert!(!headers.contains_key("authorization"));
+            }
+        }
+        upstream_task.abort();
+    }
 
     /// Check that the exported schema is up-to-date.
     #[test]
@@ -761,86 +805,6 @@ mod tests {
         fs::write(path, &sdl).unwrap();
 
         assert_snapshot!(file, sdl);
-    }
-
-    #[tokio::test]
-    async fn subscription_admission_rejects_invalid_headers_and_uninitialized_watermarks() {
-        use rtd_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcArgs;
-        use rtd_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
-        let reader = LedgerGrpcReader::new(
-            "http://127.0.0.1:9".parse().unwrap(),
-            LedgerGrpcArgs::default(),
-            None,
-            &prometheus::Registry::new(),
-            10,
-            10,
-        )
-        .await
-        .unwrap();
-        let loader = KvLoader::new(reader);
-        let schema = Schema::build(
-            crate::api::query::Query::default(),
-            crate::api::mutation::Mutation,
-            crate::api::subscription::Subscription,
-        )
-        .finish();
-        let watermark = Arc::new(tokio::sync::RwLock::new(Arc::new(
-            task::watermark::Watermarks::default(),
-        )));
-        let throttle = SubscriptionThrottle {
-            nodes_per_second: 0,
-            delay_metric: prometheus::Histogram::with_opts(prometheus::HistogramOpts::new(
-                "admission_test_delay",
-                "test",
-            ))
-            .unwrap(),
-        };
-        for (values, expected) in [
-            (vec!["01"], axum::http::StatusCode::BAD_REQUEST),
-            (vec!["5", "5"], axum::http::StatusCode::BAD_REQUEST),
-            (vec!["5"], axum::http::StatusCode::SERVICE_UNAVAILABLE),
-            (vec![], axum::http::StatusCode::SERVICE_UNAVAILABLE),
-        ] {
-            let mut headers = axum::http::HeaderMap::new();
-            for value in values {
-                headers.append("x-rtd-visible-checkpoint", value.parse().unwrap());
-            }
-            let request = axum::http::Request::builder()
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"query":"subscription { checkpoints { cursor } }"}"#,
-                ))
-                .unwrap();
-            let request =
-                <GraphQLRequest as axum::extract::FromRequest<()>>::from_request(request, &())
-                    .await
-                    .unwrap_or_else(|_| panic!("valid GraphQL request should extract"));
-            let response = graphql_subscriptions(
-                ConnectInfo("127.0.0.1:12345".parse().unwrap()),
-                Extension(schema.clone()),
-                Extension(SubscriptionsEnabled(true)),
-                Extension(throttle.clone()),
-                Extension(watermark.clone()),
-                Extension(loader.clone()),
-                Extension(publication_guard::PublicationGuard::default()),
-                Extension(None),
-                headers,
-                request,
-            )
-            .await;
-            assert_eq!(response.status(), expected);
-            let body = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert!(
-                value["errors"]
-                    .as_array()
-                    .is_some_and(|errors| !errors.is_empty())
-            );
-            assert!(value.get("data").is_none_or(|data| data.is_null()));
-        }
     }
 
     #[tokio::test]

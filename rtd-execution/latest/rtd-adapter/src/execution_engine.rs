@@ -637,7 +637,7 @@ pub(crate) mod checked {
         let charge = if execution_params.early_errors().is_some() {
             0
         } else {
-            pre_execution::publish_upgrade_charge(transaction_kind, protocol_config)
+            pre_execution::charge(transaction_kind, protocol_config)
         };
         gas_charger.settle_pre_execution(charge)
     }
@@ -769,14 +769,14 @@ pub(crate) mod checked {
         gas_charger: &mut GasCharger,
         temporary_store: &mut TemporaryStore<'_>,
     ) -> Result<(), ExecutionError> {
-        reset_to_inputs(gas_charger, temporary_store);
+        reset_to_inputs(gas_charger, temporary_store)?;
         if gas_charger.is_gasless() {
             charge_storage(gas_charger, temporary_store, StorageTier::RebatesOnly)
         } else {
             charge_storage(gas_charger, temporary_store, StorageTier::InputsOnly).or_else(|_| {
                 // The inputs do not fit: the whole budget goes to computation and only the rebates
                 // settle.
-                reset_to_inputs(gas_charger, temporary_store);
+                reset_to_inputs(gas_charger, temporary_store)?;
                 charge_storage(gas_charger, temporary_store, StorageTier::RebatesOnly)
             })
         }
@@ -784,10 +784,14 @@ pub(crate) mod checked {
 
     // Drop the execution writes and re-smash gas. The mutable inputs are touched again so their
     // versions still bump.
-    fn reset_to_inputs(gas_charger: &mut GasCharger, temporary_store: &mut TemporaryStore<'_>) {
+    fn reset_to_inputs(
+        gas_charger: &mut GasCharger,
+        temporary_store: &mut TemporaryStore<'_>,
+    ) -> Result<(), ExecutionError> {
         temporary_store.drop_writes();
-        gas_charger.resmash(temporary_store);
+        gas_charger.resmash(temporary_store)?;
         temporary_store.ensure_active_inputs_mutated();
+        Ok(())
     }
 
     fn check_effects<Mode: ExecutionMode>(
@@ -1133,6 +1137,10 @@ pub(crate) mod checked {
                         EndOfEpochTransactionKind::ForwardingAddressRegistryCreate => {
                             assert!(protocol_config.create_forwarding_address_registry());
                             builder = setup_forwarding_address_registry_create(builder);
+                        }
+                        EndOfEpochTransactionKind::FreezeListCreate => {
+                            assert!(protocol_config.create_freeze_list());
+                            builder = setup_freeze_list_create(builder);
                         }
                     }
                 }
@@ -1847,6 +1855,21 @@ pub(crate) mod checked {
                 vec![],
             )
             .expect("Unable to generate forwarding_address_registry_create transaction!");
+        builder
+    }
+
+    fn setup_freeze_list_create(
+        mut builder: ProgrammableTransactionBuilder,
+    ) -> ProgrammableTransactionBuilder {
+        builder
+            .move_call(
+                RTD_FRAMEWORK_ADDRESS.into(),
+                ident_str!("coin_regulation").to_owned(),
+                ident_str!("create").to_owned(),
+                vec![],
+                vec![],
+            )
+            .expect("Unable to generate freeze_list_create transaction!");
         builder
     }
 }

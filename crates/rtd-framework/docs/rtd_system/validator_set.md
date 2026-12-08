@@ -10,6 +10,7 @@ title: Module `rtd_system::validator_set`
 -  [Struct `ValidatorJoinEvent`](#rtd_system_validator_set_ValidatorJoinEvent)
 -  [Struct `ValidatorLeaveEvent`](#rtd_system_validator_set_ValidatorLeaveEvent)
 -  [Struct `VotingPowerAdmissionStartEpochKey`](#rtd_system_validator_set_VotingPowerAdmissionStartEpochKey)
+-  [Struct `RegisteredPqPubkey`](#rtd_system_validator_set_RegisteredPqPubkey)
 -  [Constants](#@Constants_0)
 -  [Function `new`](#rtd_system_validator_set_new)
 -  [Function `request_add_validator_candidate`](#rtd_system_validator_set_request_add_validator_candidate)
@@ -49,6 +50,10 @@ title: Module `rtd_system::validator_set`
 -  [Function `active_validator_mut`](#rtd_system_validator_set_active_validator_mut)
 -  [Function `pending_validator`](#rtd_system_validator_set_pending_validator)
 -  [Function `pending_validator_mut`](#rtd_system_validator_set_pending_validator_mut)
+-  [Function `update_validator_next_epoch_pq_pubkey`](#rtd_system_validator_set_update_validator_next_epoch_pq_pubkey)
+-  [Function `update_candidate_validator_pq_pubkey`](#rtd_system_validator_set_update_candidate_validator_pq_pubkey)
+-  [Function `register_pq_pubkey`](#rtd_system_validator_set_register_pq_pubkey)
+-  [Function `unregister_pq_pubkey`](#rtd_system_validator_set_unregister_pq_pubkey)
 -  [Function `candidate_validator`](#rtd_system_validator_set_candidate_validator)
 -  [Function `candidate_validator_mut`](#rtd_system_validator_set_candidate_validator_mut)
 -  [Function `get_validator_ref`](#rtd_system_validator_set_get_validator_ref)
@@ -76,7 +81,17 @@ title: Module `rtd_system::validator_set`
 -  [Function `get_pending_validator_ref`](#rtd_system_validator_set_get_pending_validator_ref)
 
 
-<pre><code><b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
+<pre><code><b>use</b> <a href="../std/address.md#std_address">std::address</a>;
+<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
+<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
+<b>use</b> <a href="../std/internal.md#std_internal">std::internal</a>;
+<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
+<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
+<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
+<b>use</b> <a href="../std/u128.md#std_u128">std::u128</a>;
+<b>use</b> <a href="../std/u64.md#std_u64">std::u64</a>;
+<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
+<b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
 <b>use</b> <a href="../rtd/accumulator_settlement.md#rtd_accumulator_settlement">rtd::accumulator_settlement</a>;
 <b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
 <b>use</b> <a href="../rtd/bag.md#rtd_bag">rtd::bag</a>;
@@ -110,16 +125,6 @@ title: Module `rtd_system::validator_set`
 <b>use</b> <a href="../rtd_system/validator_cap.md#rtd_system_validator_cap">rtd_system::validator_cap</a>;
 <b>use</b> <a href="../rtd_system/validator_wrapper.md#rtd_system_validator_wrapper">rtd_system::validator_wrapper</a>;
 <b>use</b> <a href="../rtd_system/voting_power.md#rtd_system_voting_power">rtd_system::voting_power</a>;
-<b>use</b> <a href="../std/address.md#std_address">std::address</a>;
-<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
-<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
-<b>use</b> <a href="../std/internal.md#std_internal">std::internal</a>;
-<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
-<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
-<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
-<b>use</b> <a href="../std/u128.md#std_u128">std::u128</a>;
-<b>use</b> <a href="../std/u64.md#std_u64">std::u64</a>;
-<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
 </code></pre>
 
 
@@ -462,6 +467,39 @@ of new validators based on a minimum voting power rather than a minimum stake.
 
 </details>
 
+<a name="rtd_system_validator_set_RegisteredPqPubkey"></a>
+
+## Struct `RegisteredPqPubkey`
+
+The key in <code><a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">ValidatorSet</a>.extra_fields</code> of a post-quantum public key that a candidate, pending
+or active validator has, as a current key or as a staged key. The value is the address of
+that validator.
+
+The entries make a post-quantum public key unique among validators and among the roles of
+one validator. <code>pubkey_hash</code> is the Blake2b-256 hash of the key, because the key is about
+2 KB.
+
+
+<pre><code><b>public</b> <b>struct</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_RegisteredPqPubkey">RegisteredPqPubkey</a> <b>has</b> <b>copy</b>, drop, store
+</code></pre>
+
+
+
+<details>
+<summary>Fields</summary>
+
+
+<dl>
+<dt>
+<code>pubkey_hash: vector&lt;u8&gt;</code>
+</dt>
+<dd>
+</dd>
+</dl>
+
+
+</details>
+
 <a name="@Constants_0"></a>
 
 ## Constants
@@ -607,6 +645,16 @@ of new validators based on a minimum voting power rather than a minimum stake.
 
 
 <pre><code><b>const</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_EAlreadyValidator">EAlreadyValidator</a>: u64 = 15;
+</code></pre>
+
+
+
+<a name="rtd_system_validator_set_EDuplicatePqPubkey"></a>
+
+A validator already has the post-quantum public key, as a current key or as a staged key.
+
+
+<pre><code><b>const</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_EDuplicatePqPubkey">EDuplicatePqPubkey</a>: u64 = 16;
 </code></pre>
 
 
@@ -779,6 +827,7 @@ Called by <code><a href="../rtd_system/rtd_system.md#rtd_system_rtd_system">rtd_
     <b>assert</b>!(self.validator_candidates.contains(validator_address), <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ENotValidatorCandidate">ENotValidatorCandidate</a>);
     <b>let</b> <b>mut</b> <a href="../rtd_system/validator.md#rtd_system_validator">validator</a> = self.validator_candidates.remove(validator_address).destroy();
     <b>assert</b>!(<a href="../rtd_system/validator.md#rtd_system_validator">validator</a>.is_preactive(), <a href="../rtd_system/validator_set.md#rtd_system_validator_set_EValidatorNotCandidate">EValidatorNotCandidate</a>);
+    <a href="../rtd_system/validator.md#rtd_system_validator">validator</a>.pq_pubkeys().do!(|pubkey| self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
     <b>let</b> staking_pool_id = <a href="../rtd_system/validator.md#rtd_system_validator">validator</a>.staking_pool_id();
     // Remove the <a href="../rtd_system/validator.md#rtd_system_validator">validator</a>'s staking pool from mappings.
     self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_staking_pool_mappings">staking_pool_mappings</a>.remove(staking_pool_id);
@@ -846,7 +895,7 @@ Return <code><b>true</b></code> if a  candidate validator with <code>stake</code
 <pre><code><b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_can_join">can_join</a>(self: &<a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">ValidatorSet</a>, stake: u64, ctx: &TxContext): bool {
     <b>let</b> (min_joining_voting_power, _, _) = self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_get_voting_power_thresholds">get_voting_power_thresholds</a>(ctx);
     // <b>if</b> the <a href="../rtd_system/validator.md#rtd_system_validator">validator</a> will have at least `min_joining_voting_power` after joining, they can join.
-    // Preserve the inherited voting-power admission formula until RTD defines its own proposal.
+    // this formula comes from SIP-39: https://github.com/rtd-foundation/sips/blob/main/sips/sip-39.md
     <b>let</b> future_total_stake = self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_total_stake">total_stake</a> + stake;
     <b>let</b> future_validator_voting_power = <a href="../rtd_system/voting_power.md#rtd_system_voting_power_derive_raw_voting_power">voting_power::derive_raw_voting_power</a>(
         stake,
@@ -882,7 +931,7 @@ return (min, low, very low voting power) thresholds
         <b>if</b> (self.extra_fields.contains(key)) self.extra_fields[key] // will give us the phase 1 values
         <b>else</b> ctx.epoch() + 1
     };
-    // Preserve the inherited three-phase thresholds until RTD defines its own proposal.
+    // these numbers come from SIP-39: https://github.com/rtd-foundation/sips/blob/main/sips/sip-39.md
     <b>let</b> curr_epoch = ctx.epoch();
     <b>if</b> (curr_epoch &lt; start_epoch + <a href="../rtd_system/validator_set.md#rtd_system_validator_set_PHASE_LENGTH">PHASE_LENGTH</a>) (12, 8, 4) // phase 1
     <b>else</b> <b>if</b> (curr_epoch &lt; start_epoch + (2 * <a href="../rtd_system/validator_set.md#rtd_system_validator_set_PHASE_LENGTH">PHASE_LENGTH</a>)) (6, 4, 2) // phase 2
@@ -1231,7 +1280,12 @@ It does the following things:
     <a href="../rtd_system/voting_power.md#rtd_system_voting_power_set_voting_power">voting_power::set_voting_power</a>(&<b>mut</b> self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_active_validators">active_validators</a>, new_total_stake);
     // At this point, self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_active_validators">active_validators</a> are updated <b>for</b> next epoch.
     // Now we process the staged <a href="../rtd_system/validator.md#rtd_system_validator">validator</a> metadata.
-    self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_active_validators">active_validators</a>.do_mut!(|v| v.effectuate_staged_metadata());
+    <b>let</b> <b>mut</b> replaced_pq_pubkeys = vector[];
+    self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_active_validators">active_validators</a>.do_mut!(|v| {
+        v.effectuate_staged_metadata();
+        replaced_pq_pubkeys.append(v.effectuate_staged_pq_pubkeys());
+    });
+    replaced_pq_pubkeys.do!(|pubkey| self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
 }
 </code></pre>
 
@@ -2083,6 +2137,134 @@ Get mutable reference to a pending validator by address.
 
 </details>
 
+<a name="rtd_system_validator_set_update_validator_next_epoch_pq_pubkey"></a>
+
+## Function `update_validator_next_epoch_pq_pubkey`
+
+Update the post-quantum public key that the active validator <code>ctx.sender()</code> has in <code>role</code>,
+taking effects from next epoch.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">rtd_system::validator_set::ValidatorSet</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../rtd/tx_context.md#rtd_tx_context_TxContext">rtd::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">ValidatorSet</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    <b>let</b> validator_address = ctx.sender();
+    <b>let</b> replaced = self
+        .<a href="../rtd_system/validator_set.md#rtd_system_validator_set_active_validator_mut">active_validator_mut</a>(validator_address)
+        .update_next_epoch_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
+    self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(pubkey, validator_address);
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_system_validator_set_update_candidate_validator_pq_pubkey"></a>
+
+## Function `update_candidate_validator_pq_pubkey`
+
+Update the post-quantum public key that the candidate validator <code>ctx.sender()</code> has in <code>role</code>.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">rtd_system::validator_set::ValidatorSet</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../rtd/tx_context.md#rtd_tx_context_TxContext">rtd::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">ValidatorSet</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    <b>let</b> validator_address = ctx.sender();
+    <b>let</b> replaced = self
+        .<a href="../rtd_system/validator_set.md#rtd_system_validator_set_candidate_validator_mut">candidate_validator_mut</a>(validator_address)
+        .update_candidate_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
+    self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(pubkey, validator_address);
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_system_validator_set_register_pq_pubkey"></a>
+
+## Function `register_pq_pubkey`
+
+
+
+<pre><code><b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">rtd_system::validator_set::ValidatorSet</a>, pubkey: vector&lt;u8&gt;, validator_address: <b>address</b>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">ValidatorSet</a>, pubkey: vector&lt;u8&gt;, validator_address: <b>address</b>) {
+    <b>let</b> key = <a href="../rtd_system/validator_set.md#rtd_system_validator_set_RegisteredPqPubkey">RegisteredPqPubkey</a> { pubkey_hash: hash::blake2b256(&pubkey) };
+    <b>assert</b>!(!self.extra_fields.contains(key), <a href="../rtd_system/validator_set.md#rtd_system_validator_set_EDuplicatePqPubkey">EDuplicatePqPubkey</a>);
+    self.extra_fields.add(key, validator_address);
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_system_validator_set_unregister_pq_pubkey"></a>
+
+## Function `unregister_pq_pubkey`
+
+
+
+<pre><code><b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">rtd_system::validator_set::ValidatorSet</a>, pubkey: vector&lt;u8&gt;)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(self: &<b>mut</b> <a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorSet">ValidatorSet</a>, pubkey: vector&lt;u8&gt;) {
+    <b>let</b> key = <a href="../rtd_system/validator_set.md#rtd_system_validator_set_RegisteredPqPubkey">RegisteredPqPubkey</a> { pubkey_hash: hash::blake2b256(&pubkey) };
+    // The epoch change calls this function, and an <b>abort</b> there puts the network in safe mode.
+    // A missing <b>entry</b> is therefore not an error.
+    <b>if</b> (self.extra_fields.contains(key)) {
+        self.extra_fields.remove&lt;_, <b>address</b>&gt;(key);
+    }
+}
+</code></pre>
+
+
+
+</details>
+
 <a name="rtd_system_validator_set_candidate_validator"></a>
 
 ## Function `candidate_validator`
@@ -2325,6 +2507,7 @@ Remove <code><a href="../rtd_system/validator.md#rtd_system_validator">validator
         self.at_risk_validators.remove(&validator_address);
     };
     <a href="../rtd_system/validator_set.md#rtd_system_validator_set_clean_report_records_leaving_validator">clean_report_records_leaving_validator</a>(validator_report_records, validator_address);
+    <a href="../rtd_system/validator.md#rtd_system_validator">validator</a>.pq_pubkeys().do!(|pubkey| self.<a href="../rtd_system/validator_set.md#rtd_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
     event::emit(<a href="../rtd_system/validator_set.md#rtd_system_validator_set_ValidatorLeaveEvent">ValidatorLeaveEvent</a> {
         epoch: new_epoch,
         validator_address,
@@ -2558,6 +2741,8 @@ Returns the unadjusted amounts of staking reward and storage fund reward for eac
 ): (vector&lt;u64&gt;, vector&lt;u64&gt;) {
     <b>let</b> <b>mut</b> staking_reward_amounts = vector[];
     <b>let</b> <b>mut</b> storage_fund_reward_amounts = vector[];
+    <b>let</b> length = validators.length();
+    <b>let</b> storage_fund_reward_per_validator = total_storage_fund_reward / length;
     validators.do_ref!(|<a href="../rtd_system/validator.md#rtd_system_validator">validator</a>| {
         // Integer divisions will truncate the results. Because of this, we expect that at the end
         // there will be some reward remaining in `total_staking_reward`.
@@ -2565,14 +2750,8 @@ Returns the unadjusted amounts of staking reward and storage fund reward for eac
         <b>let</b> <a href="../rtd_system/voting_power.md#rtd_system_voting_power">voting_power</a> = <a href="../rtd_system/validator.md#rtd_system_validator">validator</a>.<a href="../rtd_system/voting_power.md#rtd_system_voting_power">voting_power</a>();
         <b>let</b> reward_amount = <a href="../rtd_system/validator_set.md#rtd_system_validator_set_mul_div">mul_div</a>!(<a href="../rtd_system/voting_power.md#rtd_system_voting_power">voting_power</a>, total_staking_reward, total_voting_power);
         staking_reward_amounts.push_back(reward_amount);
-        // Storage fund rewards are split by the same voting power <b>as</b> staking rewards. Splitting
-        // them per <a href="../rtd_system/validator.md#rtd_system_validator">validator</a> instead would reward splitting one stake across many validators.
-        <b>let</b> storage_fund_reward_amount = <a href="../rtd_system/validator_set.md#rtd_system_validator_set_mul_div">mul_div</a>!(
-            <a href="../rtd_system/voting_power.md#rtd_system_voting_power">voting_power</a>,
-            total_storage_fund_reward,
-            total_voting_power,
-        );
-        storage_fund_reward_amounts.push_back(storage_fund_reward_amount);
+        // Storage fund's share of the rewards are equally distributed among validators.
+        storage_fund_reward_amounts.push_back(storage_fund_reward_per_validator);
     });
     (staking_reward_amounts, storage_fund_reward_amounts)
 }
@@ -2616,6 +2795,7 @@ The staking rewards are shared with the stakers while the storage fund ones are 
     <b>let</b> <b>mut</b> adjusted_staking_reward_amounts = vector[];
     <b>let</b> <b>mut</b> adjusted_storage_fund_reward_amounts = vector[];
     <b>let</b> length = validators.length();
+    <b>let</b> num_unslashed_validators = length - individual_staking_reward_adjustments.length();
     length.do!(|i| {
         <b>let</b> <a href="../rtd_system/validator.md#rtd_system_validator">validator</a> = &validators[i];
         // Integer divisions will truncate the results. Because of this, we expect that at the end
@@ -2650,13 +2830,8 @@ The staking rewards are shared with the stakers while the storage fund ones are 
             <b>let</b> adjustment = individual_storage_fund_reward_adjustments[&i];
             unadjusted_storage_fund_reward_amount - adjustment
         } <b>else</b> {
-            // Otherwise the slashed rewards should be distributed among the unslashed
-            // validators in proportion to their voting power.
-            <b>let</b> adjustment = <a href="../rtd_system/validator_set.md#rtd_system_validator_set_mul_div">mul_div</a>!(
-                total_storage_fund_reward_adjustment,
-                <a href="../rtd_system/voting_power.md#rtd_system_voting_power">voting_power</a>,
-                total_unslashed_validator_voting_power,
-            );
+            // Otherwise the slashed rewards should be equally distributed among the unslashed validators.
+            <b>let</b> adjustment = total_storage_fund_reward_adjustment / num_unslashed_validators;
             unadjusted_storage_fund_reward_amount + adjustment
         };
         adjusted_storage_fund_reward_amounts.push_back(adjusted_storage_fund_reward_amount);

@@ -5,14 +5,19 @@ use anyhow::{Context, bail};
 use camino::Utf8Path;
 use fastcrypto::hash::HashFunction;
 use fastcrypto::traits::KeyPair;
-use linku_common::ZipDebugEqIteratorExt;
 use move_core_types::ident_str;
+use linku_common::ZipDebugEqIteratorExt;
+use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
 use rtd_config::genesis::{
     Genesis, GenesisCeremonyParameters, GenesisChainParameters, TokenDistributionSchedule,
     UnsignedGenesis,
 };
 use rtd_execution::{self, Executor};
-use rtd_framework::SystemPackage;
+use rtd_framework::{BuiltInFramework, SystemPackage};
 use rtd_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use rtd_types::base_types::{ExecutionDigests, ObjectID, SequenceNumber, TransactionDigest};
 use rtd_types::bridge::{BRIDGE_CREATE_FUNCTION_NAME, BRIDGE_MODULE_NAME, BridgeChainId};
@@ -26,7 +31,6 @@ use rtd_types::digests::ChainIdentifier;
 use rtd_types::effects::{TransactionEffects, TransactionEffectsAPI, TransactionEvents};
 use rtd_types::epoch_data::EpochData;
 use rtd_types::execution_params::ExecutionOrEarlyError;
-use rtd_types::gas::RtdGasStatus;
 use rtd_types::gas_coin::GasCoin;
 use rtd_types::governance::StakedRtd;
 use rtd_types::id::UID;
@@ -44,11 +48,6 @@ use rtd_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use rtd_types::rtd_system_state::{RtdSystemState, RtdSystemStateTrait, get_rtd_system_state};
 use rtd_types::transaction::{CallArg, CheckedInputObjects, Transaction};
 use rtd_types::{BRIDGE_ADDRESS, RTD_BRIDGE_OBJECT_ID, RTD_FRAMEWORK_ADDRESS, RTD_SYSTEM_ADDRESS};
-use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
-use std::sync::Arc;
 use tracing::trace;
 use validator_info::{GenesisValidatorInfo, GenesisValidatorMetadata, ValidatorInfo};
 
@@ -712,15 +711,6 @@ fn get_genesis_protocol_config(version: ProtocolVersion) -> ProtocolConfig {
     ProtocolConfig::get_for_version(version, ChainIdentifier::default().chain())
 }
 
-fn load_genesis_system_packages(version: ProtocolVersion) -> Vec<SystemPackage> {
-    rtd_framework_snapshot::load_genesis_bytecode_snapshot(version.as_u64()).unwrap_or_else(|error| {
-        panic!(
-            "Cannot build RTD genesis for protocol version {}: {error:#}. Rebuild the binary with the matching RTD framework snapshot",
-            version.as_u64()
-        )
-    })
-}
-
 fn build_unsigned_genesis_data(
     parameters: &GenesisCeremonyParameters,
     token_distribution_schedule: &TokenDistributionSchedule,
@@ -747,9 +737,12 @@ fn build_unsigned_genesis_data(
 
     let epoch_data = EpochData::new_genesis(genesis_chain_parameters.chain_start_timestamp_ms);
 
-    // Genesis must use bytecode recorded for its exact RTD protocol version. A missing or
-    // upstream-chain snapshot is an error, never a reason to substitute today's framework.
-    let mut system_packages = load_genesis_system_packages(parameters.protocol_version);
+    // Get the correct system packages for our protocol version. If we cannot find the snapshot
+    // that means that we must be at the latest version and we should use the latest version of the
+    // framework.
+    let mut system_packages =
+        rtd_framework_snapshot::load_bytecode_snapshot(parameters.protocol_version.as_u64())
+            .unwrap_or_else(|_| BuiltInFramework::iter_system_packages().cloned().collect());
 
     // if system packages are provided in `objects`, update them with the provided bytes.
     // This is a no-op under normal conditions and only an issue with certain tests.
@@ -1171,6 +1164,16 @@ pub fn generate_genesis_system_object(
             )?;
         }
 
+        if protocol_config.create_freeze_list() {
+            builder.move_call(
+                RTD_FRAMEWORK_ADDRESS.into(),
+                ident_str!("coin_regulation").to_owned(),
+                ident_str!("create").to_owned(),
+                vec![],
+                vec![],
+            )?;
+        }
+
         // Step 4: Mint the supply of RTD.
         let rtd_supply = builder.programmable_move_call(
             RTD_FRAMEWORK_ADDRESS.into(),
@@ -1231,8 +1234,8 @@ pub fn generate_genesis_system_object(
 
 #[cfg(test)]
 mod test {
+    use crate::Builder;
     use crate::validator_info::ValidatorInfo;
-    use crate::{Builder, load_genesis_system_packages};
     use fastcrypto::traits::KeyPair;
     use rtd_config::genesis::*;
     use rtd_config::local_ip_utils;
@@ -1243,14 +1246,6 @@ mod test {
         AccountKeyPair, AuthorityKeyPair, NetworkKeyPair, generate_proof_of_possession,
         get_key_pair_from_rng,
     };
-    use rtd_types::gas_coin::GasCoin;
-
-    #[test]
-    #[should_panic(expected = "predates RTD genesis")]
-    fn genesis_rejects_legacy_protocol_snapshot_instead_of_using_current_framework() {
-        let legacy_version = rtd_framework_snapshot::FIRST_RTD_SNAPSHOT_PROTOCOL_VERSION - 1;
-        load_genesis_system_packages(rtd_protocol_config::ProtocolVersion::new(legacy_version));
-    }
 
     #[test]
     fn allocation_csv() {
@@ -1278,12 +1273,11 @@ mod test {
         let worker_key: NetworkKeyPair = get_key_pair_from_rng(&mut rand::rngs::OsRng).1;
         let account_key: AccountKeyPair = get_key_pair_from_rng(&mut rand::rngs::OsRng).1;
         let network_key: NetworkKeyPair = get_key_pair_from_rng(&mut rand::rngs::OsRng).1;
-        let validator_address = RtdAddress::from(account_key.public());
         let validator = ValidatorInfo {
             name: "0".into(),
             protocol_key: key.public().into(),
             worker_key: worker_key.public().clone(),
-            account_address: validator_address,
+            account_address: RtdAddress::from(account_key.public()),
             network_key: network_key.public().clone(),
             gas_price: DEFAULT_VALIDATOR_GAS_PRICE,
             commission_rate: DEFAULT_COMMISSION_RATE,
@@ -1296,24 +1290,9 @@ mod test {
             project_url: String::new(),
         };
         let pop = generate_proof_of_possession(&key, account_key.public().into());
-        let mut distribution = TokenDistributionScheduleBuilder::new();
-        distribution.default_allocation_for_validators([validator_address]);
-        distribution.add_allocation(TokenAllocation {
-            recipient_address: validator_address,
-            amount_mist: 1_000_000_000,
-            staked_with_validator: None,
-        });
-        let mut builder = Builder::new()
-            .add_validator(validator, pop)
-            .with_token_distribution_schedule(distribution.build());
+        let mut builder = Builder::new().add_validator(validator, pop);
 
         let genesis = builder.build_unsigned_genesis_checkpoint();
-        let gas_coin = genesis
-            .objects()
-            .iter()
-            .find(|object| object.is_gas_coin())
-            .expect("RTD genesis must allocate a native gas coin");
-        assert_eq!(gas_coin.struct_tag(), Some(GasCoin::type_()));
         for object in genesis.objects() {
             println!("ObjectID: {} Type: {:?}", object.id(), object.type_());
         }

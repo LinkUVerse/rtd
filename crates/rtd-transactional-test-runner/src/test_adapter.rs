@@ -86,7 +86,10 @@ use rtd_types::transaction::Command;
 use rtd_types::transaction::ProgrammableTransaction;
 use rtd_types::transaction_executor::SimulateTransactionResult;
 use rtd_types::utils::to_sender_signed_transaction_with_multi_signers;
-use rtd_types::{BRIDGE_ADDRESS, MOVE_STDLIB_PACKAGE_ID, RTD_DISPLAY_REGISTRY_OBJECT_ID};
+use rtd_types::{
+    BRIDGE_ADDRESS, MOVE_STDLIB_PACKAGE_ID, RTD_DISPLAY_REGISTRY_OBJECT_ID,
+    RTD_FREEZE_LIST_OBJECT_ID,
+};
 use rtd_types::{DEEPBOOK_ADDRESS, RTD_DENY_LIST_OBJECT_ID};
 use rtd_types::{DEEPBOOK_PACKAGE_ID, RTD_RANDOMNESS_STATE_OBJECT_ID};
 use rtd_types::{
@@ -141,6 +144,7 @@ const WELL_KNOWN_OBJECTS: &[ObjectID] = &[
     RTD_COIN_REGISTRY_OBJECT_ID,
     RTD_DISPLAY_REGISTRY_OBJECT_ID,
     RTD_ACCUMULATOR_ROOT_OBJECT_ID,
+    RTD_FREEZE_LIST_OBJECT_ID,
 ];
 // TODO use the file name as a seed
 const RNG_SEED: [u8; 32] = [
@@ -1484,7 +1488,9 @@ impl MoveTestAdapter<'_> for RtdTestAdapter {
                     RtdValue::Shared(_, _, _) => {
                         bail!("shared object is not supported as an input")
                     }
-                    RtdValue::Withdraw(_, _) | RtdValue::AllowanceWithdraw(_, _, _, _) => {
+                    RtdValue::Withdraw(_, _)
+                    | RtdValue::AllowanceWithdraw(_, _, _, _)
+                    | RtdValue::Seize(_, _, _, _) => {
                         bail!("withdraw reservation is not supported as an input for set-address")
                     }
                     RtdValue::CoinReservation(_, _) => {
@@ -2840,6 +2846,12 @@ async fn create_validator_fullnode(
     reference_gas_price: Option<u64>,
     with_fullnode: bool,
 ) -> (Arc<AuthorityState>, Option<Arc<AuthorityState>>) {
+    // Genesis and both node builds need the same process-wide protocol config override.
+    // Install it here because separate overrides in each build would conflict.
+    let _guard = {
+        let protocol_config = protocol_config.clone();
+        ProtocolConfig::apply_overrides_for_testing(move |_, _| protocol_config.clone())
+    };
     // Build network config once and share it between validator and fullnode
     let network_config = {
         let mut builder =
@@ -2849,12 +2861,6 @@ async fn create_validator_fullnode(
         Arc::new(builder.build())
     };
 
-    // Both builds need the same process-wide protocol config override.
-    // Install it here because separate overrides in each build would conflict.
-    let _guard = {
-        let protocol_config = protocol_config.clone();
-        ProtocolConfig::apply_overrides_for_testing(move |_, _| protocol_config.clone())
-    };
     let build_node = |keypair: Option<AuthorityKeyPair>| {
         let network_config = network_config.clone();
         let objects = objects.to_vec();

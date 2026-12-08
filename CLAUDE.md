@@ -70,12 +70,10 @@ rtd/
 │   ├── rtd-node/                       # Validator node implementation
 │   ├── rtd-framework/                  # Move system packages & stdlib
 │   ├── rtd-types/                      # Core type definitions
-│   ├── rtd-json-rpc/                   # JSON-RPC API server
 │   ├── rtd-indexer-alt-graphql/        # GraphQL API server
 │   └── rtd-indexer-alt/                # Blockchain data indexer
 ├── consensus/                          # Consensus mechanism (Mysticeti)
 ├── rtd-execution/                      # Move execution layer with versions
-├── dapps/                              # Frontend applications
 └── external-crates/                    # Move compiler and VM
 ```
 
@@ -142,6 +140,12 @@ Note in the PR description which downstream consumers were updated.
 ### Raising a PR:
 
 When opening or updating a PR in this repo, always invoke the `/send-pr` skill.
+
+### Prose (including code comments)
+
+1. Prose should almost always be sentances that have a noun and a verb.
+2. Adjectives should be used only when they are necessary for correct meaning.
+3. Do not use analogies or metaphors.
 
 ### Comment Writing Guidelines
 

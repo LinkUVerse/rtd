@@ -1,7 +1,6 @@
 // Copyright (c) LinkU Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-pub mod alpha_ledger_grpc_reader;
 pub mod checkpoints;
 pub mod consistent_reader;
 pub mod cp_sequence_numbers;
@@ -11,8 +10,6 @@ pub mod error;
 pub mod events;
 pub mod fullnode_client;
 pub mod governance;
-mod grpc_tls;
-pub mod historical_displays;
 pub mod kv_loader;
 pub mod ledger_grpc_reader;
 pub(crate) mod metrics;

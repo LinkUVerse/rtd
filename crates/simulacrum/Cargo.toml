@@ -10,7 +10,6 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-rtd-package-resolver.workspace = true
 anyhow.workspace = true
 bcs.workspace = true
 fastcrypto.workspace = true

@@ -80,7 +80,8 @@ use tracing::Level;
 use tracing::info;
 use tracing::warn;
 
-const MAX_REPLACEMENTS_PER_CYCLE: usize = 2;
+/// Fewest channels `refresh` may replace per maintenance cycle.
+const MIN_REPLACEMENTS_PER_CYCLE: usize = 2;
 
 /// `PoolEntry::last_response_nanos` of a channel that has never responded.
 const NO_RESPONSE: u64 = u64::MAX;
@@ -121,6 +122,14 @@ pub struct PoolConfig {
     /// request on the channel receives anything, so it should be at least
     /// `http2_stream_window_bytes` times the most requests a channel carries at once.
     pub http2_connection_window_bytes: u32,
+    /// Most locally reset HTTP/2 streams each channel remembers so late frames from BigTable on
+    /// cancelled reads are ignored instead of answered with another RST_STREAM.
+    pub http2_max_concurrent_reset_streams: usize,
+    /// How long each channel remembers a locally reset HTTP/2 stream before forgetting it.
+    pub http2_reset_stream_duration: Duration,
+    /// Maximum library-initiated error resets a channel allows over its lifetime before closing
+    /// with GOAWAY (`too_many_internal_resets`). `None` disables the limit.
+    pub http2_max_local_error_reset_streams: Option<usize>,
 }
 
 /// Thresholds for detecting, quarantining, and replacing stalled channels.
@@ -384,7 +393,10 @@ impl ChannelPool {
     ) -> Self {
         let endpoint = endpoint
             .initial_stream_window_size(config.http2_stream_window_bytes)
-            .initial_connection_window_size(config.http2_connection_window_bytes);
+            .initial_connection_window_size(config.http2_connection_window_bytes)
+            .http2_max_concurrent_reset_streams(config.http2_max_concurrent_reset_streams)
+            .http2_reset_stream_duration(config.http2_reset_stream_duration)
+            .http2_max_local_error_reset_streams(config.http2_max_local_error_reset_streams);
         Self {
             inner: Arc::new(ChannelPoolInner {
                 entries: ArcSwap::from_pointee(Vec::new()),
@@ -478,14 +490,15 @@ impl ChannelPool {
 }
 
 impl ChannelPoolInner {
-    /// Replace channels that have exceeded their refresh age. Limits replacements
-    /// per cycle to `MAX_REPLACEMENTS_PER_CYCLE` to avoid reconnection storms.
+    /// Replace channels that have exceeded their refresh age, at most
+    /// [`replacements_per_cycle`] per cycle to avoid reconnection storms.
     /// Also resets and logs per-channel error/success counters.
     async fn refresh(&self) {
         let _write = self.entries_write_lock.lock().await;
         let snapshot = self.entries.load_full();
         let mut new_entries: Vec<Arc<PoolEntry>> = (*snapshot).clone();
         let now = Instant::now();
+        let replacement_limit = replacements_per_cycle(snapshot.len(), &self.config);
         let mut replacements = 0;
 
         for (idx, entry) in snapshot.iter().enumerate() {
@@ -498,7 +511,7 @@ impl ChannelPoolInner {
                 );
             }
 
-            if replacements >= MAX_REPLACEMENTS_PER_CYCLE {
+            if replacements >= replacement_limit {
                 continue;
             }
 
@@ -1257,6 +1270,15 @@ impl Default for PoolConfig {
             // still streams faster than a BigTable read needs at in-region round trips.
             http2_stream_window_bytes: 256 << 10,
             http2_connection_window_bytes: 256 << 20,
+            // List scans cancel BigTable ReadRows streams once a page is full, and a stalled
+            // channel quarantine resets every open stream on the channel at once. Remember reset
+            // streams long enough for late in-flight frames to arrive and be ignored instead of
+            // triggering another RST_STREAM, and disable h2's monotonic local-error-reset cap so
+            // occasional stragglers past the window cannot accumulate over a channel's lifetime
+            // and GOAWAY the connection. BigTable is a trusted peer.
+            http2_max_concurrent_reset_streams: 2_000,
+            http2_reset_stream_duration: Duration::from_secs(10),
+            http2_max_local_error_reset_streams: None,
         }
     }
 }
@@ -1618,6 +1640,19 @@ fn millis(duration: Duration) -> u64 {
     duration.as_millis() as u64
 }
 
+/// Channels `refresh` may replace per maintenance cycle: at least `MIN_REPLACEMENTS_PER_CYCLE`,
+/// and enough to replace the whole pool within one `refresh_jitter` window. Channels opened
+/// together, such as the `initial_pool_size` opened at startup, all come due within that window,
+/// and BigTable's frontend disconnects a channel still open about 60 minutes after it connected.
+fn replacements_per_cycle(pool_size: usize, config: &PoolConfig) -> usize {
+    let cycles_per_jitter_window = (config.refresh_jitter.as_millis()
+        / config.maintenance_interval.as_millis().max(1))
+    .max(1) as usize;
+    pool_size
+        .div_ceil(cycles_per_jitter_window)
+        .max(MIN_REPLACEMENTS_PER_CYCLE)
+}
+
 fn compute_refresh_at(refresh_age: Duration, refresh_jitter: Duration) -> Instant {
     let jitter = if refresh_jitter.is_zero() {
         Duration::ZERO
@@ -1642,6 +1677,7 @@ mod tests {
     use crate::bigtable::client::BigtablePrimer;
     use crate::bigtable::client::CheckpointSpan;
     use crate::bigtable::client::ReadRowsRetryConfig;
+    use crate::bigtable::client::raw_h2_server::GoAway;
     use crate::bigtable::client::raw_h2_server::RawH2Server;
     use crate::bigtable::client::raw_h2_server::ReadRowsMode;
     use crate::bigtable::metrics::KvMetrics;
@@ -2093,33 +2129,67 @@ mod tests {
 
         pool.inner.refresh().await;
 
-        // Both entries expired, both replaced (within MAX_REPLACEMENTS_PER_CYCLE=2).
+        // Both entries expired, both replaced (within MIN_REPLACEMENTS_PER_CYCLE=2).
         assert_eq!(metrics(&pool).channels_replaced.get(), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_age_refresh_caps_replacements_per_cycle() {
         let (_mock, endpoint, _handle) = start_mock_server().await;
         let registry = Registry::new();
 
+        // A jitter window of 2 cycles over 4 channels allows MIN_REPLACEMENTS_PER_CYCLE=2.
         let config = PoolConfig {
             initial_pool_size: 4,
             min_pool_size: 1,
             max_pool_size: 10,
+            maintenance_interval: Duration::from_secs(1),
             refresh_age: Duration::from_millis(0),
-            refresh_jitter: Duration::ZERO,
+            refresh_jitter: Duration::from_secs(2),
             ..PoolConfig::default()
         };
         let pool = ChannelPool::new(endpoint, config, None, Some(&registry));
         pool.connect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
 
-        // All 4 entries are expired, but only MAX_REPLACEMENTS_PER_CYCLE=2 replaced per cycle.
+        // All 4 entries are expired, but only 2 are replaced per cycle.
         pool.inner.refresh().await;
         assert_eq!(metrics(&pool).channels_replaced.get(), 2);
 
         // Second cycle replaces the remaining 2.
         pool.inner.refresh().await;
         assert_eq!(metrics(&pool).channels_replaced.get(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channels_opened_at_startup_are_all_refreshed_before_bigtable_disconnects_them() {
+        let (_mock, endpoint, _handle) = start_mock_server().await;
+        let registry = Registry::new();
+
+        let config = PoolConfig {
+            initial_pool_size: 40,
+            min_pool_size: 40,
+            ..PoolConfig::default()
+        };
+        let (interval, refresh_age, refresh_jitter) = (
+            config.maintenance_interval,
+            config.refresh_age,
+            config.refresh_jitter,
+        );
+        let pool = ChannelPool::new(endpoint, config, None, Some(&registry));
+        pool.connect().await.unwrap();
+
+        // Maintenance cycles from the refresh age until one cycle past the jitter window: the
+        // startup channels come due inside the window and must all be replaced by its end,
+        // well before the frontend's ~60-minute disconnect.
+        tokio::time::advance(refresh_age).await;
+        let mut elapsed = refresh_age;
+        while elapsed <= refresh_age + refresh_jitter + interval {
+            pool.inner.refresh().await;
+            tokio::time::advance(interval).await;
+            elapsed += interval;
+        }
+        assert_eq!(metrics(&pool).channels_replaced.get(), 40);
     }
 
     #[test]
@@ -3112,9 +3182,9 @@ mod tests {
         assert_eq!(entry.waiting.load(Ordering::Relaxed), 0);
         server.wait_for_resets(1_500).await;
 
-        // The server keeps sending DATA on every stream the client reset. Most of those streams
-        // are past h2's short memory of locally reset streams; if h2 answered each late frame
-        // with its own reset, the 1024 local-reset limit would make it GOAWAY.
+        // The server keeps sending DATA on every stream the client reset. Under h2's defaults
+        // (50 remembered streams, 1,024 local error resets), late frames on these streams would
+        // close the connection with GOAWAY(too_many_internal_resets).
         server.flood_reset_streams(512).await;
         assert_eq!(server.client_goaway(), None);
 
@@ -3207,5 +3277,65 @@ mod tests {
         }
         assert_eq!(server.client_goaway(), None);
         assert_eq!(server.connections(), 1);
+    }
+
+    /// Cancel `count` held streams on a one-channel pool with `config`, flood each with a late
+    /// DATA frame, and return any GOAWAY frame the client sent.
+    async fn flood_cancelled_streams(config: PoolConfig, count: usize) -> Option<GoAway> {
+        let server = RawH2Server::start().await;
+        let pool = ChannelPool::new(server.endpoint(), config, None, None);
+        pool.connect().await.unwrap();
+        server.set_read_rows_mode(ReadRowsMode::HoldAfterHeaders);
+        let streams = open_held_streams(&pool, count).await;
+        drop(streams);
+        server.wait_for_resets(count).await;
+        server.flood_reset_streams(512).await;
+        server.client_goaway()
+    }
+
+    #[tokio::test]
+    async fn http2_reset_stream_config_controls_goaway_on_late_frames() {
+        // h2's built-in defaults (50 remembered streams, 1024 local error reset limit) GOAWAY when
+        // 1,200 cancelled streams receive late DATA frames.
+        let goaway = flood_cancelled_streams(
+            PoolConfig {
+                http2_max_concurrent_reset_streams: 50,
+                http2_reset_stream_duration: Duration::from_secs(1),
+                http2_max_local_error_reset_streams: Some(1_024),
+                ..PoolConfig::singleton()
+            },
+            1_200,
+        )
+        .await
+        .expect("h2 defaults should GOAWAY on 1,200 late frames");
+        assert_eq!(goaway.debug_data.as_ref(), b"too_many_internal_resets");
+
+        // Remembering all 1,200 reset streams absorbs every late frame without counting toward
+        // even a strict local-error-reset cap of 1.
+        let goaway = flood_cancelled_streams(
+            PoolConfig {
+                http2_max_concurrent_reset_streams: 2_000,
+                http2_reset_stream_duration: Duration::from_secs(10),
+                http2_max_local_error_reset_streams: Some(1),
+                ..PoolConfig::singleton()
+            },
+            1_200,
+        )
+        .await;
+        assert_eq!(goaway, None);
+
+        // Disabling the local-error-reset cap avoids GOAWAY even when late frames arrive after
+        // streams have been evicted from the reset cache.
+        let goaway = flood_cancelled_streams(
+            PoolConfig {
+                http2_max_concurrent_reset_streams: 50,
+                http2_reset_stream_duration: Duration::from_millis(1),
+                http2_max_local_error_reset_streams: None,
+                ..PoolConfig::singleton()
+            },
+            1_200,
+        )
+        .await;
+        assert_eq!(goaway, None);
     }
 }

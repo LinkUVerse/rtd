@@ -4,6 +4,8 @@
 use anyhow::{Context, Result};
 use fastcrypto::encoding::{Base64, Encoding};
 use fastcrypto::hash::HashFunction;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::{fs, path::Path};
 use rtd_types::authenticator_state::{AuthenticatorStateInner, get_authenticator_state};
 use rtd_types::base_types::{ObjectID, RtdAddress};
 use rtd_types::clock::Clock;
@@ -15,19 +17,17 @@ use rtd_types::gas_coin::TOTAL_SUPPLY_MIST;
 use rtd_types::messages_checkpoint::{
     CertifiedCheckpointSummary, CheckpointContents, CheckpointSummary, VerifiedCheckpoint,
 };
+use rtd_types::storage::ObjectStore;
 use rtd_types::rtd_system_state::{
     RtdSystemState, RtdSystemStateTrait, RtdSystemStateWrapper, RtdValidatorGenesis,
     get_rtd_system_state, get_rtd_system_state_wrapper,
 };
-use rtd_types::storage::ObjectStore;
 use rtd_types::transaction::Transaction;
 use rtd_types::{RTD_BRIDGE_OBJECT_ID, RTD_RANDOMNESS_STATE_OBJECT_ID};
 use rtd_types::{
     committee::{Committee, EpochId, ProtocolVersion},
     object::Object,
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fs, path::Path};
 use tracing::trace;
 
 #[derive(Clone, Debug)]
@@ -554,7 +554,7 @@ impl TokenDistributionSchedule {
     /// allocation to the stake subsidy fund. It must be in the following format:
     /// `0x0000000000000000000000000000000000000000000000000000000000000000,<amount to stake subsidy fund>,`
     ///
-    /// All entries in a token distribution schedule must add up to the total supply of Rtd.
+    /// All entries in a token distribution schedule must add up to 10B Rtd.
     pub fn from_csv<R: std::io::Read>(reader: R) -> Result<Self> {
         let mut reader = csv::Reader::from_reader(reader);
         let mut allocations: Vec<TokenAllocation> =
@@ -562,7 +562,7 @@ impl TokenDistributionSchedule {
         assert_eq!(
             TOTAL_SUPPLY_MIST,
             allocations.iter().map(|a| a.amount_mist).sum::<u64>(),
-            "Token Distribution Schedule must add up to the total supply of Rtd",
+            "Token Distribution Schedule must add up to 10B Rtd",
         );
         let stake_subsidy_fund_allocation = allocations.pop().unwrap();
         assert_eq!(

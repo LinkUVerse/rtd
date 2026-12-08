@@ -59,11 +59,22 @@ jobs:
           export previous_release_branch="releases/rtd-v${previous_release_version}-release"
           echo "previous_release_branch=${previous_release_branch}" >> $GITHUB_ENV
 
+      - name: Keep the release version check from main
+        shell: bash
+        run: cp scripts/check-release-version.sh "$RUNNER_TEMP/"
+
       - name: Checkout release branch
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
         with:
           fetch-depth: 0
           ref: ${{ inputs.rtd_commit }}
+
+      - name: Check the release version is not already released from another commit
+        shell: bash
+        run: |
+          # Runs before the network branch moves or any tag is created.
+          version=$(grep '^version =' Cargo.toml | head -1 | tr -d '"' | awk '{ print $3 }')
+          "$RUNNER_TEMP/check-release-version.sh" "$version" "$(git rev-parse HEAD)"
 
       - name: Update ${{ inputs.network }} branch
         shell: bash
@@ -72,7 +83,7 @@ jobs:
           echo "rtd_release_version=${rtd_release_version}" >> $GITHUB_ENV
 
           echo "${{ secrets.RTD_CREATE_RELEASE }}" | gh auth login --with-token
-          echo "{\"sha\": \"${{ inputs.rtd_commit }}\", \"force\": true}" | gh api -X PATCH /repos/${{ github.repository }}/git/refs/heads/${{ inputs.network }} \
+          echo "{\"sha\": \"${{ inputs.rtd_commit }}\", \"force\": true}" | gh api -X PATCH /repos/LinkUVerse/rtd/git/refs/heads/${{ inputs.network }} \
             --header "Accept: application/vnd.github+json" --input -
 
       - name: Update framework/${{ inputs.network }} branch
@@ -80,7 +91,7 @@ jobs:
         shell: bash
         run: |
           echo "${{ secrets.RTD_CREATE_RELEASE }}" | gh auth login --with-token
-          echo "{\"sha\": \"${{ inputs.rtd_commit }}\", \"force\": true}" | gh api -X PATCH /repos/${{ github.repository }}/git/refs/heads/framework/${{ inputs.network }} \
+          echo "{\"sha\": \"${{ inputs.rtd_commit }}\", \"force\": true}" | gh api -X PATCH /repos/LinkUVerse/rtd/git/refs/heads/framework/${{ inputs.network }} \
             --header "Accept: application/vnd.github+json" --input -
 
       - name: Create ${{ inputs.network }}-v${{ env.rtd_release_version }} release tag
@@ -94,7 +105,7 @@ jobs:
           echo "new_tag=${release_tag}" >> "$GITHUB_OUTPUT"
 
           echo "{\"ref\": \"refs/tags/${release_tag}\", \"sha\": \"${{ inputs.rtd_commit }}\"}" | \
-            gh api -X POST /repos/${{ github.repository }}/git/refs \
+            gh api -X POST /repos/LinkUVerse/rtd/git/refs \
               --header "Accept: application/vnd.github+json" --input -
 
       - name: Get commits for branches
@@ -106,10 +117,10 @@ jobs:
         run: |
           echo "previous_commit=$(curl -s \
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/${{ github.repository }}/commits/${{ env.PREVIOUS_BRANCH }}| jq .sha | tr -d '"')" >> $GITHUB_ENV
+            https://api.github.com/repos/LinkUVerse/rtd/commits/${{ env.PREVIOUS_BRANCH }}| jq .sha | tr -d '"')" >> $GITHUB_ENV
           echo "current_commit=$(curl -s \
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/${{ github.repository }}/commits/${{ env.CURRENT_BRANCH }} | jq .sha | tr -d '"')" >> $GITHUB_ENV
+            https://api.github.com/repos/LinkUVerse/rtd/commits/${{ env.CURRENT_BRANCH }} | jq .sha | tr -d '"')" >> $GITHUB_ENV
 
       - name: Checkout main
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
@@ -120,7 +131,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # pin@v6.2.0
         with:
-          python-version: 3.10.10
+          python-version: "3.12"
 
       - name: Generate Release Notes for ${{ env.release_tag }}
         shell: bash
@@ -133,7 +144,7 @@ jobs:
           GH_TOKEN=${{ secrets.GITHUB_TOKEN }} \
           python ./scripts/release_notes.py generate ${{ env.PREVIOUS_COMMIT }} ${{ env.CURRENT_COMMIT }} | tee -a ${{ env.RELEASE_NOTES_FILE }}
           echo "---" >> ${{ env.RELEASE_NOTES_FILE }}
-          echo "#### Full Log: https://github.com/${{ github.repository }}/commits/${{ env.RELEASE_TAG }}" >> ${{ env.RELEASE_NOTES_FILE }}
+          echo "#### Full Log: https://github.com/LinkUVerse/rtd/commits/${{ env.RELEASE_TAG }}" >> ${{ env.RELEASE_NOTES_FILE }}
 
           if [[ ${{ env.RELEASE_TAG }} == devnet* ]]; then
             echo "pre_release=true" >> $GITHUB_ENV
@@ -156,15 +167,14 @@ jobs:
 
   announce-release:
     name: Announce Release in Discord
-    if: ${{ inputs.announce == true && inputs.network != 'devnet' && vars.RTD_OPERATIONS_REPOSITORY != '' }}
+    if: ${{ inputs.announce == true && inputs.network != 'devnet' }}
     needs: create-release
     runs-on: ubuntu-latest
     steps:
-      - name: Dispatch Release Announce in configured operations repository
-        if: ${{ vars.RTD_OPERATIONS_REPOSITORY != '' }}
+      - name: Dispatch Release Announce in LinkUVerse/rtd-operations
         uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # pin@v4.0.1
         with:
-          repository: ${{ vars.RTD_OPERATIONS_REPOSITORY }}
+          repository: LinkUVerse/rtd-operations
           token: ${{ secrets.DOCKER_BINARY_BUILDS_DISPATCH }}
           event-type: rtd-release-announce
           client-payload: '{"environment": "${{ inputs.network }}"}'

@@ -6,9 +6,7 @@ use std::str::FromStr;
 use anyhow::Context as _;
 use anyhow::anyhow;
 use async_trait::async_trait;
-use prost_types::FieldMask;
 use rtd_rpc::Client as RpcClient;
-use rtd_rpc::field::FieldMaskUtil;
 use rtd_rpc::proto::rtd::rpc::v2::GetCheckpointRequest;
 use rtd_rpc::proto::rtd::rpc::v2::GetServiceInfoRequest;
 use rtd_rpc::proto::rtd::rpc::v2::GetServiceInfoResponse;
@@ -31,16 +29,7 @@ impl IngestionClientTrait for RpcClient {
 
     async fn checkpoint(&self, checkpoint: u64) -> CheckpointResult {
         let request: GetCheckpointRequest = GetCheckpointRequest::by_sequence_number(checkpoint)
-            .with_read_mask(FieldMask::from_paths([
-                "summary.bcs",
-                "signature",
-                "contents.bcs",
-                "transactions.transaction.bcs",
-                "transactions.effects.bcs",
-                "transactions.effects.unchanged_loaded_runtime_objects",
-                "transactions.events.bcs",
-                "objects.objects.bcs",
-            ]));
+            .with_read_mask(Checkpoint::proto_field_mask());
 
         let response = self
             .clone()

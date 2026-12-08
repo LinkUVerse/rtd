@@ -14,18 +14,15 @@ use indicatif::ProgressBar;
 use itertools::Itertools;
 use linku_common::ZipDebugEqIteratorExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::http::HttpBuilder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{
-    Certificate, ClientOptions, DynObjectStore, Error, ObjectStore, ObjectStoreExt, RetryConfig,
+    ClientOptions, DynObjectStore, Error, ObjectStore, ObjectStoreExt, RetryConfig,
 };
 use prost::Message;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use rtd_config::object_storage_config::validate_self_hosted_endpoint;
-use rtd_rpc::proto::rtd::rpc::v2 as proto;
-use rtd_types::full_checkpoint_content::Checkpoint;
-use rtd_types::messages_checkpoint::CheckpointSequenceNumber;
 use serde::{Deserialize, Serialize};
 use serde_json;
 use std::collections::BTreeMap;
@@ -35,6 +32,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+use rtd_rpc::proto::rtd::rpc::v2 as proto;
+use rtd_types::full_checkpoint_content::Checkpoint;
+use rtd_types::messages_checkpoint::CheckpointSequenceNumber;
 use tracing::{error, warn};
 use url::Url;
 
@@ -439,35 +439,11 @@ pub async fn write_snapshot_manifest<S: ObjectStoreListExt + ObjectStorePutExt>(
     Ok(())
 }
 
-fn with_archive_s3_ca(
-    mut options: ClientOptions,
-    endpoint: &Url,
-) -> Result<ClientOptions> {
-    let path = match std::env::var("RTD_ARCHIVE_S3_CA_CERT_FILE") {
-        Ok(path) => path,
-        Err(std::env::VarError::NotPresent) => return Ok(options),
-        Err(error) => return Err(anyhow!("invalid RTD_ARCHIVE_S3_CA_CERT_FILE: {error}")),
-    };
-    if endpoint.scheme() != "https" {
-        return Err(anyhow!(
-            "RTD_ARCHIVE_S3_CA_CERT_FILE requires an HTTPS S3 endpoint"
-        ));
-    }
-    let pem = std::fs::read(&path)
-        .with_context(|| format!("failed to read RTD_ARCHIVE_S3_CA_CERT_FILE {path}"))?;
-    let certificates = Certificate::from_pem_bundle(&pem)
-        .context("RTD_ARCHIVE_S3_CA_CERT_FILE is not a PEM certificate bundle")?;
-    for certificate in certificates {
-        options = options.with_root_certificate(certificate);
-    }
-    Ok(options)
-}
-
 pub fn build_object_store(
     ingestion_url: &str,
     remote_store_options: Vec<(String, String)>,
     remote_store_headers: Vec<(String, String)>,
-) -> Result<Arc<dyn ObjectStore>> {
+) -> Arc<dyn ObjectStore> {
     let timeout_secs = 5;
     let mut client_options = ClientOptions::new()
         .with_timeout(Duration::from_secs(timeout_secs))
@@ -476,8 +452,8 @@ pub fn build_object_store(
         let mut headers = HeaderMap::new();
         for (name, value) in &remote_store_headers {
             headers.insert(
-                HeaderName::from_bytes(name.as_bytes())?,
-                HeaderValue::from_str(value)?,
+                HeaderName::from_bytes(name.as_bytes()).expect("invalid remote store header name"),
+                HeaderValue::from_str(value).expect("invalid remote store header value"),
             );
         }
         client_options = client_options.with_default_headers(headers);
@@ -489,70 +465,49 @@ pub fn build_object_store(
     };
     let url = ingestion_url
         .parse::<Url>()
-        .context("Invalid archival ingestion URL")?;
+        .expect("archival ingestion url must be valid");
     if url.scheme() == "file" {
-        let path = url
-            .to_file_path()
-            .map_err(|_| anyhow!("Invalid local archival ingestion path"))?;
-        Ok(Arc::new(LocalFileSystem::new_with_prefix(path)?))
+        Arc::new(
+            LocalFileSystem::new_with_prefix(
+                url.to_file_path()
+                    .expect("archival ingestion url must have a valid file path"),
+            )
+            .expect("failed to create local file system store"),
+        )
     } else if url.scheme() == "gs" {
-        Err(anyhow!(
-            "GCS is not an RTD archival source; use self-hosted MinIO"
-        ))
-    } else if url.scheme() == "s3" || url.host_str().unwrap_or_default().starts_with("s3") {
-        let option = |name: &str| {
-            remote_store_options
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.as_str())
-        };
-        let endpoint = option("aws_endpoint")
-            .map(str::to_owned)
-            .or_else(|| std::env::var("AWS_ENDPOINT").ok())
-            .filter(|value| !value.is_empty())
-            .context("Explicit self-hosted S3 endpoint is required")?;
-        validate_self_hosted_endpoint(&endpoint)?;
-        client_options = with_archive_s3_ca(client_options, &Url::parse(&endpoint)?)?;
-        let access_key = option("aws_access_key_id")
-            .map(str::to_owned)
-            .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-            .filter(|value| !value.is_empty())
-            .context("Explicit self-hosted S3 access key is required")?;
-        let secret_key = option("aws_secret_access_key")
-            .map(str::to_owned)
-            .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
-            .filter(|value| !value.is_empty())
-            .context("Explicit self-hosted S3 secret is required")?;
-        let region = option("aws_region")
-            .map(str::to_owned)
-            .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
-            .filter(|value| !value.is_empty())
-            .context("Explicit self-hosted S3 region is required")?;
-        let mut builder = AmazonS3Builder::new()
+        let mut builder = GoogleCloudStorageBuilder::new()
             .with_client_options(client_options)
             .with_retry(retry_config)
             .with_url(ingestion_url);
         for (key, value) in &remote_store_options {
-            builder = builder.with_config(AmazonS3ConfigKey::from_str(key)?, value.clone());
+            builder = builder.with_config(
+                GoogleConfigKey::from_str(key).expect("invalid GCS config key"),
+                value.clone(),
+            );
         }
-        builder = builder
-            .with_endpoint(endpoint)
-            .with_access_key_id(access_key)
-            .with_secret_access_key(secret_key)
-            .with_region(region);
-        Ok(Arc::new(builder.build()?))
+        Arc::new(builder.build().expect("failed to build GCS store"))
+    } else if url.host_str().unwrap_or_default().starts_with("s3") {
+        let mut builder = AmazonS3Builder::new()
+            .with_client_options(client_options)
+            .with_retry(retry_config)
+            .with_imdsv1_fallback()
+            .with_url(ingestion_url);
+        for (key, value) in &remote_store_options {
+            builder = builder.with_config(
+                AmazonS3ConfigKey::from_str(key).expect("invalid S3 config key"),
+                value.clone(),
+            );
+        }
+        Arc::new(builder.build().expect("failed to build S3 store"))
     } else {
-        validate_self_hosted_endpoint(ingestion_url)?;
-        if url.scheme() == "https" {
-            client_options = with_archive_s3_ca(client_options, &url)?;
-        }
-        Ok(Arc::new(
+        Arc::new(
             HttpBuilder::new()
                 .with_url(url.to_string())
                 .with_client_options(client_options)
                 .with_retry(retry_config)
-                .build()?,
-        ))
+                .build()
+                .expect("failed to build HTTP store"),
+        )
     }
 }
 
@@ -597,7 +552,7 @@ pub async fn end_of_epoch_data(
     url: &str,
     remote_store_options: Vec<(String, String)>,
 ) -> anyhow::Result<Vec<CheckpointSequenceNumber>> {
-    let store = build_object_store(url, remote_store_options, vec![])?;
+    let store = build_object_store(url, remote_store_options, vec![]);
     let response = store.get(&Path::from("epochs.json")).await?;
     let bytes = response.bytes().await?;
     Ok(serde_json::from_slice(&bytes)?)
@@ -605,21 +560,14 @@ pub async fn end_of_epoch_data(
 
 #[cfg(test)]
 mod tests {
-    use crate::object_store::util::build_object_store;
     use crate::object_store::util::{
         MANIFEST_FILENAME, copy_recursively, delete_recursively, write_snapshot_manifest,
     };
     use object_store::path::Path;
-    use rtd_config::object_storage_config::{ObjectStoreConfig, ObjectStoreType};
     use std::fs;
     use std::num::NonZeroUsize;
+    use rtd_config::object_storage_config::{ObjectStoreConfig, ObjectStoreType};
     use tempfile::TempDir;
-
-    #[test]
-    fn archive_reader_rejects_hosted_cloud_sources() {
-        assert!(build_object_store("gs://bucket", vec![], vec![]).is_err());
-        assert!(build_object_store("https://storage.googleapis.com/rtd", vec![], vec![]).is_err());
-    }
 
     #[tokio::test]
     pub async fn test_copy_recursively() -> anyhow::Result<()> {

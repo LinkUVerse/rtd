@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use async_graphql::dataloader::DataLoader;
+use bytes::Bytes;
 use prometheus::Registry;
 use rtd_rpc::proto::rtd::rpc::v2 as grpc;
 use rtd_types::base_types::ObjectID;
@@ -18,15 +19,14 @@ use rtd_types::effects::TransactionEffectsAPI;
 use rtd_types::effects::TransactionEvents;
 use rtd_types::event::Event;
 use rtd_types::message_envelope::Message;
-use rtd_types::messages_checkpoint::CheckpointContents;
 use rtd_types::messages_checkpoint::CheckpointSummary;
 use rtd_types::object::Object;
 use rtd_types::signature::GenericSignature;
 use rtd_types::transaction::TransactionData;
 use tonic::transport::Uri;
 
-use crate::alpha_ledger_grpc_reader::AlphaLedgerGrpcReader;
-use crate::checkpoints::CheckpointKey;
+use crate::checkpoints::CheckpointContentsKey;
+use crate::checkpoints::CheckpointSummaryKey;
 use crate::error::Error;
 use crate::events::TransactionEventsKey;
 use crate::ledger_grpc_reader::CheckpointedTransaction;
@@ -34,6 +34,7 @@ use crate::ledger_grpc_reader::LedgerGrpcArgs;
 use crate::ledger_grpc_reader::LedgerGrpcReader;
 use crate::ledger_grpc_reader::MAX_BATCH_GET_OBJECTS;
 use crate::ledger_grpc_reader::MAX_BATCH_GET_TRANSACTIONS;
+use crate::monotonic_read::CheckpointFloor;
 use crate::objects::VersionedObjectKey;
 use crate::transactions::ProtoEffectsKey;
 use crate::transactions::TransactionKey;
@@ -46,13 +47,14 @@ pub struct KvArgs {
     #[arg(long)]
     pub kv_max_decoding_message_size: Option<usize>,
 
-    /// Explicit gRPC endpoint URL for a ledger service that you operate.
+    /// gRPC endpoint URL for the ledger service (e.g., archive.mainnet.rtd.io)
     #[arg(long)]
     pub ledger_grpc_url: Option<Uri>,
 
-    /// Whether the configured ledger gRPC service serves the List APIs (e.g. bitmap-backed
-    /// transaction pagination). When unset, treated as `false`.
-    #[arg(long, alias = "experimental-query-apis")]
+    /// Ignored: the ledger gRPC List APIs are always used. Still accepted so that deployments
+    /// passing it keep starting.
+    // TODO: Remove in a future release, once deployments stop passing it.
+    #[arg(long, alias = "experimental-query-apis", hide = true)]
     pub enable_list_apis: Option<bool>,
 
     /// Time spent waiting for a request to the kv store to complete, in milliseconds.
@@ -101,13 +103,16 @@ impl KvArgs {
     /// `LedgerGrpcReader`'s batch-chunking size below `MAX_BATCH_GET_TRANSACTIONS`/
     /// `MAX_BATCH_GET_OBJECTS`, never raise it above — a larger value would just be
     /// rejected by the ledger gRPC/KV-RPC service, so it's clamped rather
-    /// than passed through.
+    /// than passed through. Requests are spread over `num_connections` HTTP/2 connections, and
+    /// ask for a view at least as new as `min_checkpoint` when it is set.
     pub async fn ledger_grpc_reader(
         &self,
         prefix: Option<&str>,
         registry: &Registry,
         max_batch_get_transactions: Option<usize>,
         max_batch_get_objects: Option<usize>,
+        num_connections: usize,
+        min_checkpoint: Option<CheckpointFloor>,
     ) -> anyhow::Result<Option<LedgerGrpcReader>> {
         let Some(ledger_grpc_url) = self.ledger_grpc_url.as_ref() else {
             return Ok(None);
@@ -116,7 +121,10 @@ impl KvArgs {
         Ok(Some(
             LedgerGrpcReader::new(
                 ledger_grpc_url.clone(),
-                self.ledger_grpc_args(),
+                LedgerGrpcArgs {
+                    ledger_grpc_num_connections: num_connections,
+                    ..self.ledger_grpc_args()
+                },
                 prefix,
                 registry,
                 max_batch_get_transactions
@@ -125,32 +133,7 @@ impl KvArgs {
                 max_batch_get_objects
                     .unwrap_or(MAX_BATCH_GET_OBJECTS)
                     .min(MAX_BATCH_GET_OBJECTS),
-            )
-            .await?,
-        ))
-    }
-
-    /// Construct a streaming list reader when the operator has opted in via
-    /// `enable_list_apis` AND a ledger gRPC URL is configured. Returns `None`
-    /// otherwise. Reuses the same channel settings as the v2 `ledger_grpc_reader`.
-    pub async fn alpha_ledger_grpc_reader(
-        &self,
-        prefix: Option<&str>,
-        registry: &Registry,
-    ) -> anyhow::Result<Option<AlphaLedgerGrpcReader>> {
-        if !self.enable_list_apis.unwrap_or(false) {
-            return Ok(None);
-        }
-        let Some(ledger_grpc_url) = self.ledger_grpc_url.as_ref() else {
-            return Ok(None);
-        };
-
-        Ok(Some(
-            AlphaLedgerGrpcReader::new(
-                ledger_grpc_url.clone(),
-                self.ledger_grpc_args(),
-                prefix,
-                registry,
+                min_checkpoint,
             )
             .await?,
         ))
@@ -184,18 +167,22 @@ impl KvLoader {
         self.0.load_many(keys).await
     }
 
-    pub async fn load_one_checkpoint(
+    /// Load a checkpoint's summary and validator signature, without its contents.
+    pub async fn load_one_checkpoint_summary(
         &self,
         sequence_number: u64,
-    ) -> Result<
-        Option<(
-            CheckpointSummary,
-            CheckpointContents,
-            AuthorityQuorumSignInfo<true>,
-        )>,
-        Error,
-    > {
-        self.0.load_one(CheckpointKey(sequence_number)).await
+    ) -> Result<Option<(CheckpointSummary, AuthorityQuorumSignInfo<true>)>, Error> {
+        self.0.load_one(CheckpointSummaryKey(sequence_number)).await
+    }
+
+    /// Load a checkpoint's BCS-serialized `CheckpointContents`, as returned by the ledger service.
+    pub async fn load_one_checkpoint_contents_bcs(
+        &self,
+        sequence_number: u64,
+    ) -> Result<Option<Bytes>, Error> {
+        self.0
+            .load_one(CheckpointContentsKey(sequence_number))
+            .await
     }
 
     /// Resolve a checkpoint digest to its sequence number. Returns `None` if the digest is not

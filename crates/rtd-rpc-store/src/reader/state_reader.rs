@@ -19,14 +19,19 @@
 //! - [`indexes`]: returns `Some(self)` so callers reach the
 //!   [`RpcIndexes`] impl through the same handle.
 //! - [`layout_package_store`]: supplies the package source in `layout.rs`
-//!   for response-local layout resolution.
+//!   for RPC rendering.
+
+use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use rtd_consistent_store::FrameworkSchema;
+use rtd_consistent_store::SnapshotLookup;
 use rtd_consistent_store::reader::Reader;
 use rtd_types::digests::ChainIdentifier;
 use rtd_types::digests::CheckpointDigest;
 use rtd_types::messages_checkpoint::CheckpointSequenceNumber;
 use rtd_types::storage::BackingPackageStore;
+use rtd_types::storage::CheckpointIndexes;
 use rtd_types::storage::RpcIndexes;
 use rtd_types::storage::RpcStateReader;
 use rtd_types::storage::error::Error as StorageError;
@@ -70,28 +75,36 @@ impl<R: Reader + Send + Sync> RpcStateReader for RpcStoreReader<R> {
         Some(self)
     }
 
+    fn indexes_at_checkpoint(
+        &self,
+        checkpoint: Option<CheckpointSequenceNumber>,
+    ) -> CheckpointIndexes {
+        let lookup = match checkpoint {
+            Some(k) => self.db().lookup_snapshot(k),
+            None => self.db().lookup_latest_snapshot(),
+        };
+        match lookup {
+            SnapshotLookup::Disabled => CheckpointIndexes::Disabled,
+            SnapshotLookup::Empty => CheckpointIndexes::Empty,
+            SnapshotLookup::Found(snap) => CheckpointIndexes::Available {
+                checkpoint: snap.checkpoint(),
+                indexes: Arc::new(self.at_snapshot(&snap)),
+            },
+            SnapshotLookup::NotFound { retained_range } => {
+                CheckpointIndexes::Unavailable { retained_range }
+            }
+        }
+    }
+
+    fn retained_checkpoint_indexes_range(
+        &self,
+    ) -> Option<RangeInclusive<CheckpointSequenceNumber>> {
+        self.db().retained_snapshot_range()
+    }
+
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
         Box::new(super::layout::PackageStoreOverObjects {
             schema: self.schema(),
         })
-    }
-
-    fn get_struct_layout_with_overlay(
-        &self,
-        struct_tag: &move_core_types::language_storage::StructTag,
-        overlay: &rtd_types::full_checkpoint_content::ObjectSet,
-    ) -> StorageResult<Option<move_core_types::annotated_value::MoveTypeLayout>> {
-        let backing = super::layout::PackageStoreOverObjects {
-            schema: self.schema(),
-        };
-        let overlay_store =
-            rtd_types::storage::OverlayBackingPackageStore::new(overlay, &backing);
-        let resolver = rtd_package_resolver::SyncResolver::new(overlay_store);
-        match resolver.type_layout(move_core_types::language_storage::TypeTag::Struct(
-            Box::new(struct_tag.clone()),
-        )) {
-            Ok(layout) => Ok(Some(layout)),
-            Err(e) => Err(StorageError::custom(e)),
-        }
     }
 }

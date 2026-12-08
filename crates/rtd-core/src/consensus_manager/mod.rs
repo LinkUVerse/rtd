@@ -328,6 +328,8 @@ impl ConsensusManager {
                         .max_transactions_in_block_bytes(),
                 ),
                 config.max_queue_age(),
+                config.max_pending_user_bytes(),
+                config.staggered_held_quota_percent(),
                 context.metrics().clone(),
                 context.adapter_metrics().clone(),
             ));

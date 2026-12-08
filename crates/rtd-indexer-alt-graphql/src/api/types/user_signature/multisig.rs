@@ -9,7 +9,7 @@ use crate::api::scalars::base64::Base64;
 use crate::api::types::user_signature::passkey::PasskeySignature;
 use crate::api::types::user_signature::zklogin::ZkLoginSignature;
 use crate::api::types::user_signature::{
-    Ed25519Signature, Secp256k1Signature, Secp256r1Signature, SignatureScheme,
+    Ed25519Signature, MlDsa65Signature, Secp256k1Signature, Secp256r1Signature, SignatureScheme,
 };
 
 /// An aggregated multisig signature.
@@ -17,7 +17,7 @@ use crate::api::types::user_signature::{
 pub(crate) struct MultisigSignature {
     /// The individual member signatures, one per signer who participated.
     /// Compressed signatures within a multisig do not include the signer's public key,
-    /// so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1).
+    /// so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1, ML-DSA-65).
     signatures: Option<Vec<SignatureScheme>>,
     /// A bitmap indicating which members of the committee signed.
     bitmap: Option<u16>,
@@ -46,24 +46,24 @@ pub(crate) struct MultisigMember {
 /// A multisig member's public key, varying by scheme.
 #[derive(Union, Clone)]
 pub(crate) enum MultisigMemberPublicKey {
-    MlDsa65(MlDsa65PublicKey),
     Ed25519(Ed25519PublicKey),
     Secp256k1(Secp256k1PublicKey),
     Secp256r1(Secp256r1PublicKey),
     Passkey(PasskeyPublicKey),
     ZkLogin(ZkLoginPublicIdentifier),
+    MlDsa65(MlDsa65PublicKey),
 }
 
 /// An Ed25519 public key.
-/// An ML-DSA-65 public key.
 #[derive(SimpleObject, Clone)]
-pub(crate) struct MlDsa65PublicKey {
+pub(crate) struct Ed25519PublicKey {
     /// The raw public key bytes.
     bytes: Option<Base64>,
 }
 
+/// An ML-DSA-65 (FIPS 204) public key.
 #[derive(SimpleObject, Clone)]
-pub(crate) struct Ed25519PublicKey {
+pub(crate) struct MlDsa65PublicKey {
     /// The raw public key bytes.
     bytes: Option<Base64>,
 }
@@ -135,17 +135,15 @@ fn compressed_signature_to_scheme(sig: &CompressedSignature) -> Option<Signature
                 .ok()
                 .map(|native| SignatureScheme::ZkLogin(ZkLoginSignature { native }))
         }
-        CompressedSignature::MLDSA65(b) => Some(SignatureScheme::MlDsa65(
-            crate::api::types::user_signature::MlDsa65Signature {
-                signature: Some(Base64(b.0.to_vec())),
-                public_key: None,
-            },
-        )),
         CompressedSignature::Passkey(b) => {
             bcs::from_bytes::<rtd_types::passkey_authenticator::PasskeyAuthenticator>(&b.0)
                 .ok()
                 .map(|native| SignatureScheme::Passkey(PasskeySignature { native }))
         }
+        CompressedSignature::MLDSA65(b) => Some(SignatureScheme::MlDsa65(MlDsa65Signature {
+            signature: Some(Base64(b.0.to_vec())),
+            public_key: None,
+        })),
     }
 }
 
@@ -169,9 +167,6 @@ impl From<&rtd_types::multisig::MultiSigPublicKey> for MultisigCommittee {
 impl From<&PublicKey> for MultisigMemberPublicKey {
     fn from(pk: &PublicKey) -> Self {
         match pk {
-            PublicKey::MLDSA65(_) => MultisigMemberPublicKey::MlDsa65(MlDsa65PublicKey {
-                bytes: Some(Base64(pk.as_ref().to_vec())),
-            }),
             PublicKey::Ed25519(_) => MultisigMemberPublicKey::Ed25519(Ed25519PublicKey {
                 bytes: Some(Base64(pk.as_ref().to_vec())),
             }),
@@ -195,6 +190,9 @@ impl From<&PublicKey> for MultisigMemberPublicKey {
                         .unwrap_or_default(),
                 )
             }
+            PublicKey::MLDSA65(_) => MultisigMemberPublicKey::MlDsa65(MlDsa65PublicKey {
+                bytes: Some(Base64(pk.as_ref().to_vec())),
+            }),
         }
     }
 }

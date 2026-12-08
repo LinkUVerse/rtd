@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::authority::AuthorityState;
+use crate::authority::authority_store_tables::AuthorityPerpetualTablesOptions;
 use crate::checkpoints::CheckpointStore;
 use crate::epoch::committee_store::CommitteeStore;
-use crate::execution_cache::ExecutionCacheTraitPointers;
+use crate::execution_cache::{ExecutionCacheTraitPointers, FoundObjectOrTombstone};
 use move_core_types::language_storage::StructTag;
 use parking_lot::Mutex;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use rtd_rpc_store::RpcStoreReader;
 use rtd_types::base_types::ExecutionData;
@@ -33,11 +35,14 @@ use rtd_types::object::Owner;
 use rtd_types::storage::BalanceInfo;
 use rtd_types::storage::BalanceIterator;
 use rtd_types::storage::CoinInfo;
+use rtd_types::storage::DynamicFieldFilter;
 use rtd_types::storage::DynamicFieldKey;
 use rtd_types::storage::LedgerBitmapBucketIterator;
 use rtd_types::storage::LedgerTxSeqDigest;
 use rtd_types::storage::LedgerTxSeqDigestIterator;
 use rtd_types::storage::ObjectStore;
+use rtd_types::storage::ObjectVersionsIterator;
+use rtd_types::storage::OwnedObjectFilter;
 use rtd_types::storage::OwnedObjectInfo;
 use rtd_types::storage::RpcIndexes;
 use rtd_types::storage::RpcStateReader;
@@ -46,7 +51,7 @@ use rtd_types::storage::WriteStore;
 use rtd_types::storage::error::Error as StorageError;
 use rtd_types::storage::error::Result;
 use rtd_types::storage::{BackingPackageStore, PackageObject};
-use rtd_types::storage::{ObjectKey, ReadStore};
+use rtd_types::storage::{ObjectKey, ObjectOrTombstone, ReadStore};
 use rtd_types::transaction::VerifiedTransaction;
 use tap::TapFallible;
 use tracing::error;
@@ -82,6 +87,17 @@ impl RocksDbStore {
         self.cache_traits
             .object_cache_reader
             .multi_get_objects_by_key(object_keys)
+    }
+
+    /// See [`crate::execution_cache::ObjectCacheRead::find_object_or_tombstone_lt_or_eq_version_unlocked`].
+    pub fn find_object_or_tombstone_lt_or_eq_version_unlocked(
+        &self,
+        object_id: ObjectID,
+        version: SequenceNumber,
+    ) -> Option<FoundObjectOrTombstone> {
+        self.cache_traits
+            .object_cache_reader
+            .find_object_or_tombstone_lt_or_eq_version_unlocked(object_id, version)
     }
 
     pub fn get_last_executed_checkpoint(&self) -> Option<VerifiedCheckpoint> {
@@ -136,16 +152,25 @@ impl ReadStore for RocksDbStore {
             .map_err(Into::into)
     }
 
+    /// One past the higher of the checkpoint store's `HighestPruned` and the
+    /// perpetual store's pruned-effects watermark. The checkpoint pruner deletes
+    /// a checkpoint's transaction data (and advances the pruned-effects
+    /// watermark) before it advances `HighestPruned` in a separate write, so
+    /// `HighestPruned` alone can claim checkpoints whose effects are gone.
     fn get_lowest_available_checkpoint(&self) -> Result<CheckpointSequenceNumber, StorageError> {
-        if let Some(highest_pruned_cp) = self
+        let checkpoints_pruned = self
             .checkpoint_store
             .get_highest_pruned_checkpoint_seq_number()
-            .map_err(Into::<StorageError>::into)?
-        {
-            Ok(highest_pruned_cp + 1)
-        } else {
-            Ok(0)
-        }
+            .map_err(Into::<StorageError>::into)?;
+        let effects_pruned = self
+            .cache_traits
+            .transaction_cache_reader
+            .get_highest_pruned_effects_checkpoint();
+        Ok(checkpoints_pruned
+            .into_iter()
+            .chain(effects_pruned)
+            .max()
+            .map_or(0, |pruned| pruned + 1))
     }
 
     fn get_full_checkpoint_contents(
@@ -474,6 +499,38 @@ impl RestReadStore {
     }
 }
 
+/// The live object of `entry`, or `None` if it is a tombstone.
+fn live_object(entry: ObjectOrTombstone) -> Option<Object> {
+    match entry {
+        ObjectOrTombstone::Object(object) => Some(object),
+        ObjectOrTombstone::Tombstone(_) => None,
+    }
+}
+
+/// [`RpcStateReader::retains_object_version_history`] for the node `state` runs on: `false` when
+/// it runs the tidehunter objects compactor.
+fn retains_object_version_history(state: &AuthorityState) -> bool {
+    !AuthorityPerpetualTablesOptions::objects_compactor_enabled(
+        state.config.intended_node_role().is_validator(),
+        state
+            .config
+            .authority_store_pruning_config
+            .num_epochs_to_retain,
+    )
+}
+
+/// [`RpcStateReader::get_latest_object_or_tombstone`] through the execution cache, which also
+/// holds a removal not yet committed to the store.
+fn latest_object_or_tombstone(
+    state: &AuthorityState,
+    object_id: &ObjectID,
+) -> Option<ObjectOrTombstone> {
+    state
+        .get_object_cache_reader()
+        .get_latest_object_or_tombstone(*object_id)
+        .map(|(_, item)| item)
+}
+
 impl ObjectStore for RestReadStore {
     fn get_object(&self, object_id: &rtd_types::base_types::ObjectID) -> Option<Object> {
         self.rocks.get_object(object_id)
@@ -653,23 +710,6 @@ impl RuntimeObjectResolver for RestReadStore {
 }
 
 impl RpcStateReader for RestReadStore {
-    fn get_struct_layout_with_overlay(
-        &self,
-        struct_tag: &move_core_types::language_storage::StructTag,
-        overlay: &rtd_types::full_checkpoint_content::ObjectSet,
-    ) -> Result<Option<move_core_types::annotated_value::MoveTypeLayout>> {
-        let backing_store = self.state.get_backing_package_store();
-        let overlay_store = rtd_types::storage::OverlayBackingPackageStore::new(overlay, backing_store.as_ref());
-        let resolver = rtd_package_resolver::SyncResolver::new(overlay_store);
-        match resolver.type_layout(move_core_types::language_storage::TypeTag::Struct(
-            Box::new(struct_tag.clone()),
-        )) {
-            Ok(layout) => Ok(Some(layout)),
-            Err(e) => Err(StorageError::custom(e)),
-        }
-    }
-
-
     fn get_lowest_available_checkpoint_objects(
         &self,
     ) -> rtd_types::storage::error::Result<CheckpointSequenceNumber> {
@@ -679,6 +719,10 @@ impl RpcStateReader for RestReadStore {
             .get_highest_pruned_checkpoint()
             .map(|cp| cp + 1)
             .unwrap_or(0))
+    }
+
+    fn retains_object_version_history(&self) -> bool {
+        retains_object_version_history(&self.state)
     }
 
     fn get_chain_identifier(&self) -> Result<rtd_types::digests::ChainIdentifier> {
@@ -694,6 +738,26 @@ impl RpcStateReader for RestReadStore {
 
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
         Box::new(self.state.get_backing_package_store().as_ref())
+    }
+
+    fn get_latest_object_or_tombstone(
+        &self,
+        object_id: &ObjectID,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        Ok(latest_object_or_tombstone(&self.state, object_id))
+    }
+
+    /// Unchecked: without rpc indexes this node cannot tell a pruned entry apart (see the trait
+    /// method). A tombstone at exactly the requested version records a removal there either way.
+    fn get_object_or_tombstone_lt_or_eq_version(
+        &self,
+        object_id: &ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        Ok(self
+            .rocks
+            .find_object_or_tombstone_lt_or_eq_version_unlocked(*object_id, version)
+            .map(|found| found.entry))
     }
 }
 
@@ -711,7 +775,16 @@ impl RpcStateReader for RestReadStore {
 /// - **The index surface** ([`RpcIndexes`]) — owner / type / balance /
 ///   coin / package-version listings, epoch info, and the
 ///   ledger-history bitmaps — is served from the
-///   [`RpcStoreReader`].
+///   [`RpcStoreReader`], except listings of an object's versions, which
+///   the rpc-store does not hold: they are read through the object cache
+///   ([`crate::execution_cache::ObjectCacheRead::object_versions_iter`]),
+///   which sees only versions committed to the perpetual store. That is
+///   every version a listing reads: the index bounds every listing at a
+///   checkpoint the indexer has received, and the indexer receives a
+///   checkpoint only after the executor commits its objects (the
+///   executor's broadcast follows the commit, and
+///   [`crate::rpc_store_ingestion_client::PerpetualStoreIngestionClient`]
+///   serves only executed checkpoints).
 ///
 /// The object/state available range is the intersection of the two
 /// backends' ranges (`max` of their lower bounds): a consistent read
@@ -733,6 +806,162 @@ impl RpcStoreReadStore {
             reader,
         }
     }
+
+    /// The newest entry of `object_id` at or below `version`, the object or the tombstone of a
+    /// deletion or wrap, for RPC reads. `None` if it has none, or if the entry found may be a
+    /// version below this node's object lower bound, which callers answer as a version that may
+    /// have been pruned.
+    ///
+    /// The store read does not skip the versions the pruner range-deleted: skipping them would
+    /// make the first read after each pruner write rebuild the memtable's list of range
+    /// deletions. So it can find a pruned version older than the one that replaced it, and
+    /// `may_be_below_objects_lower_bound` checks the entry against the rpc indexes.
+    ///
+    /// While the rpc indexes backfill history after a restore
+    /// ([`RpcIndexes::is_history_backfill_pending`]), the version they record at the end of a
+    /// checkpoint can be a later one, so the check can refuse a version this node holds. RPC
+    /// refuses `max_version` and `at_checkpoint` reads until the backfill finishes. An exact
+    /// `version` read reaches the check, through [`Self::find_object_or_tombstone_by_key`], only
+    /// to look for a removal after its live read missed, so during the backfill it can answer as
+    /// a version that may have been pruned rather than describe that removal.
+    pub fn find_object_or_tombstone_lt_or_eq_version(
+        &self,
+        object_id: ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        let found = self
+            .rocks
+            .find_object_or_tombstone_lt_or_eq_version_unlocked(object_id, version);
+        self.unless_below_objects_lower_bound(object_id, found)
+    }
+
+    /// The entry of `object_id` at exactly `version`, as
+    /// [`Self::find_object_or_tombstone_lt_or_eq_version`] reads it, but an older entry is
+    /// discarded before the check against the object lower bound, which then runs only for an
+    /// entry at `version`.
+    pub fn find_object_or_tombstone_by_key(
+        &self,
+        object_id: ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        let found = self
+            .rocks
+            .find_object_or_tombstone_lt_or_eq_version_unlocked(object_id, version)
+            .filter(|found| match &found.entry {
+                ObjectOrTombstone::Object(object) => object.version() == version,
+                ObjectOrTombstone::Tombstone((_, removed_at, _)) => *removed_at == version,
+            });
+        self.unless_below_objects_lower_bound(object_id, found)
+    }
+
+    /// The entry `found`, unless it may be a version below this node's object lower bound (see
+    /// [`may_be_below_objects_lower_bound`]).
+    fn unless_below_objects_lower_bound(
+        &self,
+        object_id: ObjectID,
+        found: Option<FoundObjectOrTombstone>,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        if may_be_below_objects_lower_bound(
+            &found,
+            || self.get_lowest_available_checkpoint_objects(),
+            |checkpoint| {
+                self.reader
+                    .get_object_version_at_checkpoint(object_id, checkpoint)
+            },
+            |digest| self.rocks.get_transaction_checkpoint(digest),
+            || {
+                let Some(row) = self
+                    .reader
+                    .schema()
+                    .iter_object_versions_by_checkpoint(object_id)
+                    .map_err(StorageError::custom)?
+                    .next()
+                else {
+                    return Ok(None);
+                };
+                let (key, value) = row.map_err(StorageError::custom)?;
+                Ok(Some((
+                    key.checkpoint,
+                    SequenceNumber::from_u64(value.into_inner().version),
+                )))
+            },
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(found.entry))
+    }
+}
+
+/// Whether `found`, the newest entry of an object at or below a bound read without skipping
+/// range-deleted versions, may be a version below the object lower bound
+/// (`objects_lower_bound`, see [`RpcStateReader::get_lowest_available_checkpoint_objects`]):
+/// one the pruner deleted that compaction has not dropped yet, older than a version that
+/// replaced it which compaction did drop, or one about to be pruned. The entry is checked
+/// against the object's version at the end of the last pruned checkpoint P, the checkpoint
+/// before the lower bound, which the rpc indexes record (`version_at_checkpoint`). That is the
+/// oldest version the lower bound keeps: every version below it was replaced by the end of P.
+///
+/// - An uncommitted entry (see [`FoundObjectOrTombstone::committed`]), or any entry on a node
+///   whose lower bound is 0, is not. Neither reads the lower bound or the indexes.
+/// - An entry at or above the object's version at P is not: every version above it is one the
+///   lower bound keeps, so the read skipped none. An entry below it is below the lower bound.
+/// - With no version at P, the object did not exist yet, or it was deleted or wrapped by then
+///   and pruning removed its index history. A live entry written in a checkpoint after P
+///   (`transaction_checkpoint` of the transaction that wrote it) is not: every version above it
+///   was written later still. A live entry written at or before P may be.
+/// - A tombstone records no transaction, and a node that prunes checkpoints but keeps object
+///   versions no longer has the checkpoint of a live entry's transaction once that checkpoint
+///   is pruned. With no version at P, such an entry is not below the lower bound if the
+///   object's first index row (`first_indexed_change`: its checkpoint and version) is after P
+///   and records a version at or below the entry's: the entry was written at or after that
+///   change. Otherwise it may be. The first row is read only for such an entry.
+///
+/// Read the lower bound after the entry: pruning raises it in the same write that range-deletes
+/// the versions it prunes, so a pruned version the read found is below the object's version at
+/// the P read then.
+fn may_be_below_objects_lower_bound(
+    found: &FoundObjectOrTombstone,
+    objects_lower_bound: impl FnOnce() -> Result<CheckpointSequenceNumber>,
+    version_at_checkpoint: impl FnOnce(CheckpointSequenceNumber) -> Result<Option<SequenceNumber>>,
+    transaction_checkpoint: impl FnOnce(&TransactionDigest) -> Option<CheckpointSequenceNumber>,
+    first_indexed_change: impl FnOnce() -> Result<Option<(CheckpointSequenceNumber, SequenceNumber)>>,
+) -> Result<bool> {
+    if !found.committed {
+        return Ok(false);
+    }
+    let Some(last_pruned) = objects_lower_bound()?.checked_sub(1) else {
+        return Ok(false);
+    };
+    let may_predate_first_indexed_change = |version: SequenceNumber| -> Result<bool> {
+        Ok(
+            !first_indexed_change()?.is_some_and(|(checkpoint, first_version)| {
+                checkpoint > last_pruned && first_version <= version
+            }),
+        )
+    };
+    Ok(match version_at_checkpoint(last_pruned)? {
+        Some(version_at_last_pruned) => {
+            let found_version = match &found.entry {
+                ObjectOrTombstone::Object(object) => object.version(),
+                ObjectOrTombstone::Tombstone((_, version, _)) => *version,
+            };
+            found_version < version_at_last_pruned
+        }
+        None => match &found.entry {
+            ObjectOrTombstone::Object(object) => {
+                match transaction_checkpoint(&object.previous_transaction) {
+                    Some(checkpoint) => checkpoint <= last_pruned,
+                    None => may_predate_first_indexed_change(object.version())?,
+                }
+            }
+            ObjectOrTombstone::Tombstone((_, version, _)) => {
+                may_predate_first_indexed_change(*version)?
+            }
+        },
+    })
 }
 
 impl ObjectStore for RpcStoreReadStore {
@@ -937,23 +1166,6 @@ impl RuntimeObjectResolver for RpcStoreReadStore {
 }
 
 impl RpcStateReader for RpcStoreReadStore {
-    fn get_struct_layout_with_overlay(
-        &self,
-        struct_tag: &move_core_types::language_storage::StructTag,
-        overlay: &rtd_types::full_checkpoint_content::ObjectSet,
-    ) -> Result<Option<move_core_types::annotated_value::MoveTypeLayout>> {
-        let backing_store = self.state.get_backing_package_store();
-        let overlay_store = rtd_types::storage::OverlayBackingPackageStore::new(overlay, backing_store.as_ref());
-        let resolver = rtd_package_resolver::SyncResolver::new(overlay_store);
-        match resolver.type_layout(move_core_types::language_storage::TypeTag::Struct(
-            Box::new(struct_tag.clone()),
-        )) {
-            Ok(layout) => Ok(Some(layout)),
-            Err(e) => Err(StorageError::custom(e)),
-        }
-    }
-
-
     fn get_lowest_available_checkpoint_objects(&self) -> Result<CheckpointSequenceNumber> {
         let perpetual = self
             .state
@@ -965,12 +1177,62 @@ impl RpcStateReader for RpcStoreReadStore {
         Ok(perpetual.max(rpc_store))
     }
 
+    fn retains_object_version_history(&self) -> bool {
+        retains_object_version_history(&self.state)
+    }
+
     fn get_chain_identifier(&self) -> Result<rtd_types::digests::ChainIdentifier> {
         Ok(self.state.get_chain_identifier())
     }
 
     fn indexes(&self) -> Option<&dyn RpcIndexes> {
         Some(self)
+    }
+
+    fn indexes_at_checkpoint(
+        &self,
+        checkpoint: Option<CheckpointSequenceNumber>,
+    ) -> rtd_types::storage::CheckpointIndexes {
+        self.reader.indexes_at_checkpoint(checkpoint)
+    }
+
+    fn retained_checkpoint_indexes_range(
+        &self,
+    ) -> Option<RangeInclusive<CheckpointSequenceNumber>> {
+        self.reader.retained_checkpoint_indexes_range()
+    }
+
+    fn get_object_lt_or_eq_version(
+        &self,
+        object_id: &ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<Object>> {
+        Ok(self
+            .find_object_or_tombstone_lt_or_eq_version(*object_id, version)?
+            .and_then(live_object))
+    }
+
+    fn get_latest_object_or_tombstone(
+        &self,
+        object_id: &ObjectID,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        Ok(latest_object_or_tombstone(&self.state, object_id))
+    }
+
+    fn get_object_or_tombstone_lt_or_eq_version(
+        &self,
+        object_id: &ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        self.find_object_or_tombstone_lt_or_eq_version(*object_id, version)
+    }
+
+    fn get_object_or_tombstone_by_key(
+        &self,
+        object_id: &ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<ObjectOrTombstone>> {
+        self.find_object_or_tombstone_by_key(*object_id, version)
     }
 
     fn get_highest_executed_checkpoint_seq_number(&self) -> Result<CheckpointSequenceNumber> {
@@ -993,19 +1255,41 @@ impl RpcIndexes for RpcStoreReadStore {
 
     fn owned_objects_iter(
         &self,
-        owner: RtdAddress,
-        object_type: Option<StructTag>,
-        cursor: Option<OwnedObjectInfo>,
+        owner: rtd_types::storage::OwnedObjectOwner,
+        filter: Option<&OwnedObjectFilter>,
+        lower: std::ops::Bound<rtd_types::storage::OwnedObjectKey>,
+        upper: std::ops::Bound<rtd_types::storage::OwnedObjectKey>,
+        descending: bool,
     ) -> Result<Box<dyn Iterator<Item = Result<OwnedObjectInfo, TypedStoreError>> + '_>> {
-        self.reader.owned_objects_iter(owner, object_type, cursor)
+        self.reader
+            .owned_objects_iter(owner, filter, lower, upper, descending)
+    }
+
+    fn objects_by_type_iter(
+        &self,
+        filter: Option<&OwnedObjectFilter>,
+        lower: std::ops::Bound<rtd_types::storage::ObjectByTypeKey>,
+        upper: std::ops::Bound<rtd_types::storage::ObjectByTypeKey>,
+        descending: bool,
+    ) -> Result<
+        Box<
+            dyn Iterator<Item = Result<rtd_types::storage::ObjectByTypeInfo, TypedStoreError>> + '_,
+        >,
+    > {
+        self.reader
+            .objects_by_type_iter(filter, lower, upper, descending)
     }
 
     fn dynamic_field_iter(
         &self,
         parent: ObjectID,
-        cursor: Option<DynamicFieldKey>,
-    ) -> Result<Box<dyn Iterator<Item = Result<DynamicFieldKey, TypedStoreError>> + '_>> {
-        self.reader.dynamic_field_iter(parent, cursor)
+        filter: Option<&DynamicFieldFilter>,
+        lower: std::ops::Bound<DynamicFieldKey>,
+        upper: std::ops::Bound<DynamicFieldKey>,
+        descending: bool,
+    ) -> Result<Box<dyn Iterator<Item = rtd_types::storage::DynamicFieldIteratorItem> + '_>> {
+        self.reader
+            .dynamic_field_iter(parent, filter, lower, upper, descending)
     }
 
     fn get_coin_info(&self, coin_type: &StructTag) -> Result<Option<CoinInfo>> {
@@ -1023,17 +1307,36 @@ impl RpcIndexes for RpcStoreReadStore {
     fn balance_iter(
         &self,
         owner: &RtdAddress,
-        cursor: Option<(RtdAddress, StructTag)>,
+        lower: std::ops::Bound<StructTag>,
+        upper: std::ops::Bound<StructTag>,
+        descending: bool,
     ) -> Result<BalanceIterator<'_>> {
-        self.reader.balance_iter(owner, cursor)
+        self.reader.balance_iter(owner, lower, upper, descending)
     }
 
     fn package_versions_iter(
         &self,
         original_id: ObjectID,
-        cursor: Option<u64>,
-    ) -> Result<Box<dyn Iterator<Item = Result<(u64, ObjectID), TypedStoreError>> + '_>> {
-        self.reader.package_versions_iter(original_id, cursor)
+        start_version: u64,
+        end_version_exclusive: u64,
+        descending: bool,
+    ) -> Result<rtd_types::storage::PackageVersionsIterator<'_>> {
+        self.reader.package_versions_iter(
+            original_id,
+            start_version,
+            end_version_exclusive,
+            descending,
+        )
+    }
+
+    fn packages_by_checkpoint_iter(
+        &self,
+        lower: std::ops::Bound<rtd_types::storage::PackagePublishKey>,
+        upper: std::ops::Bound<rtd_types::storage::PackagePublishKey>,
+        descending: bool,
+    ) -> Result<rtd_types::storage::PackagesByCheckpointIterator<'_>> {
+        self.reader
+            .packages_by_checkpoint_iter(lower, upper, descending)
     }
 
     fn get_package_version_storage_id(
@@ -1054,10 +1357,48 @@ impl RpcIndexes for RpcStoreReadStore {
             .get_package_at_checkpoint(original_id, checkpoint)
     }
 
+    fn get_object_version_at_checkpoint(
+        &self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<SequenceNumber>> {
+        self.reader
+            .get_object_version_at_checkpoint(object_id, checkpoint)
+    }
+
+    fn first_checkpoint_with_object_version(
+        &self,
+        object_id: ObjectID,
+        checkpoints: RangeInclusive<CheckpointSequenceNumber>,
+    ) -> Result<Option<(CheckpointSequenceNumber, SequenceNumber)>> {
+        self.reader
+            .first_checkpoint_with_object_version(object_id, checkpoints)
+    }
+
+    fn object_versions_iter(
+        &self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        descending: bool,
+    ) -> Result<ObjectVersionsIterator<'_>> {
+        let versions = self
+            .state
+            .get_object_cache_reader()
+            .object_versions_iter(object_id, versions, descending)
+            .map_err(StorageError::custom)?;
+        Ok(Box::new(
+            versions.map(|version| version.map_err(StorageError::custom)),
+        ))
+    }
+
     fn get_highest_indexed_checkpoint_seq_number(
         &self,
     ) -> Result<Option<CheckpointSequenceNumber>> {
         self.reader.get_highest_indexed_checkpoint_seq_number()
+    }
+
+    fn is_history_backfill_pending(&self) -> Result<bool> {
+        self.reader.is_history_backfill_pending()
     }
 
     fn get_highest_live_indexed_checkpoint_seq_number(
@@ -1066,8 +1407,21 @@ impl RpcIndexes for RpcStoreReadStore {
         self.reader.get_highest_live_indexed_checkpoint_seq_number()
     }
 
+    fn get_highest_indexed_checkpoint_timestamp_ms(&self) -> Result<Option<u64>> {
+        self.reader.get_highest_indexed_checkpoint_timestamp_ms()
+    }
+
+    fn get_highest_live_indexed_checkpoint_timestamp_ms(&self) -> Result<Option<u64>> {
+        self.reader
+            .get_highest_live_indexed_checkpoint_timestamp_ms()
+    }
+
     fn ledger_tx_seq_digest(&self, tx_seq: u64) -> Result<Option<LedgerTxSeqDigest>> {
         self.reader.ledger_tx_seq_digest(tx_seq)
+    }
+
+    fn ledger_tx_seq_by_digest(&self, digest: &TransactionDigest) -> Result<Option<u64>> {
+        self.reader.ledger_tx_seq_by_digest(digest)
     }
 
     fn ledger_tx_seq_digest_multi_get(
@@ -1115,5 +1469,368 @@ impl RpcIndexes for RpcStoreReadStore {
             end_bucket_exclusive,
             descending,
         )
+    }
+}
+
+#[cfg(all(test, not(tidehunter)))]
+mod tests {
+    use super::*;
+    use crate::authority::authority_store_tables::tests::{
+        object_version, write_and_prune_all_but_newest,
+    };
+    use crate::authority::authority_store_types::{
+        StoreObject, StoreObjectWrapper, get_store_object,
+    };
+    use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use rtd_consistent_store::{Db, DbOptions};
+    use rtd_rpc_store::RpcStoreSchema;
+    use rtd_rpc_store::schema::object_version_by_checkpoint;
+    use rtd_types::digests::ObjectDigest;
+    use typed_store::Map;
+
+    /// The last checkpoint the objects pruner has pruned.
+    const LAST_PRUNED: CheckpointSequenceNumber = 10;
+
+    /// `get_object_lt_or_eq_version` on a pruned node, where the pruner range-deleted versions
+    /// that compaction has dropped only some of. The reader reads past range deletions and
+    /// refuses what may be a pruned version, by the object's version at the last pruned
+    /// checkpoint or, with none, by the checkpoint of the transaction that wrote the version
+    /// found or, when this node no longer has that checkpoint, by the object's first index row.
+    #[tokio::test]
+    async fn lt_or_eq_reads_refuse_pruned_versions() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let store = state.database_for_testing();
+        let tables = &store.perpetual_tables;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, schema) =
+            Db::open::<RpcStoreSchema>(dir.path().join("rpc-store"), DbOptions::default()).unwrap();
+        let schema = Arc::new(schema);
+        let rocks = RocksDbStore::new(
+            state.execution_cache_trait_pointers_for_testing().clone(),
+            state.committee_store().clone(),
+            CheckpointStore::new_for_tests(),
+        );
+        let with_indexes = RpcStoreReadStore::new(
+            state.clone(),
+            rocks,
+            RpcStoreReader::new(db.clone(), schema.clone()),
+        );
+
+        let mut index_rows = db.batch();
+        let mut index = |object_id, version: u64, checkpoint| {
+            let (key, value) = object_version_by_checkpoint::store(
+                object_id,
+                checkpoint,
+                SequenceNumber::from_u64(version),
+            );
+            index_rows
+                .put(&schema.object_version_by_checkpoint, &key, &value)
+                .unwrap();
+        };
+        let finalize = |object: &Object, checkpoint| {
+            store
+                .deprecated_insert_finalized_transactions(
+                    &[object.previous_transaction],
+                    0,
+                    checkpoint,
+                )
+                .unwrap();
+        };
+        let write = |object: &Object| {
+            tables
+                .objects
+                .insert(
+                    &ObjectKey(object.id(), object.version()),
+                    &get_store_object(object.clone()),
+                )
+                .unwrap();
+        };
+        let write_deletion = |object_id, version: u64| {
+            tables
+                .objects
+                .insert(
+                    &ObjectKey(object_id, SequenceNumber::from_u64(version)),
+                    &StoreObjectWrapper::from(StoreObject::Deleted),
+                )
+                .unwrap();
+        };
+
+        // Versions 1, 2 and 3, written in checkpoints 3, 5 and 8: 3 is the object's version at
+        // the end of the last pruned checkpoint, and the pruner range-deleted 1 and 2 and
+        // retracted their index rows.
+        let pruned = ObjectID::random();
+        let pruned_versions =
+            [1, 2, 3].map(|version| object_version(pruned, version, TransactionDigest::random()));
+        write_and_prune_all_but_newest(tables, dir.path(), &pruned_versions);
+        index(pruned, 3, 8);
+        finalize(&pruned_versions[2], 8);
+
+        // Created after the last pruned checkpoint, so it has no version at it.
+        let created = object_version(ObjectID::random(), 5, TransactionDigest::random());
+        write(&created);
+        index(created.id(), 5, LAST_PRUNED + 2);
+        finalize(&created, LAST_PRUNED + 2);
+
+        // No version at the last pruned checkpoint, as when the object was deleted or wrapped by
+        // then and pruning removed its index history: a version written before it, and one
+        // whose transaction's checkpoint this node no longer has and with no index row.
+        let written_before = object_version(ObjectID::random(), 4, TransactionDigest::random());
+        write(&written_before);
+        finalize(&written_before, LAST_PRUNED - 3);
+        let checkpoint_unknown = object_version(ObjectID::random(), 6, TransactionDigest::random());
+        write(&checkpoint_unknown);
+
+        // Deleted in checkpoint 12, after the last pruned checkpoint: at version 3, after version
+        // 2, written in checkpoint 8 and so the object's version at the end of the last pruned
+        // checkpoint; and at version 6, after version 5, created in checkpoint 11 and so with no
+        // version at the end of it.
+        let deleted_after_live = object_version(ObjectID::random(), 2, TransactionDigest::random());
+        write(&deleted_after_live);
+        index(deleted_after_live.id(), 2, LAST_PRUNED - 2);
+        finalize(&deleted_after_live, LAST_PRUNED - 2);
+        write_deletion(deleted_after_live.id(), 3);
+        index(deleted_after_live.id(), 3, LAST_PRUNED + 2);
+        let created_and_deleted =
+            object_version(ObjectID::random(), 5, TransactionDigest::random());
+        write(&created_and_deleted);
+        index(created_and_deleted.id(), 5, LAST_PRUNED + 1);
+        finalize(&created_and_deleted, LAST_PRUNED + 1);
+        write_deletion(created_and_deleted.id(), 6);
+        index(created_and_deleted.id(), 6, LAST_PRUNED + 2);
+        // Deleted at version 4 with no index row: its history was pruned, or it was never
+        // indexed.
+        let deleted_unindexed = ObjectID::random();
+        write_deletion(deleted_unindexed, 4);
+        // Wrapped at version 3 with its index history pruned, then unwrapped at version 7 in
+        // checkpoint 12: the first index row is after the last pruned checkpoint but above the
+        // tombstone, so the wrap may have come before it.
+        let unwrapped_after = ObjectID::random();
+        write_deletion(unwrapped_after, 3);
+        let unwrapped = object_version(unwrapped_after, 7, TransactionDigest::random());
+        write(&unwrapped);
+        index(unwrapped_after, 7, LAST_PRUNED + 2);
+        finalize(&unwrapped, LAST_PRUNED + 2);
+
+        // Version 2, written in checkpoint 8, then version 4, written in checkpoint 12: above the
+        // object's version at the end of the last pruned checkpoint, it needs no transaction
+        // checkpoint.
+        let mutated_after = ObjectID::random();
+        let before_floor = object_version(mutated_after, 2, TransactionDigest::random());
+        write(&before_floor);
+        index(mutated_after, 2, LAST_PRUNED - 2);
+        write(&object_version(
+            mutated_after,
+            4,
+            TransactionDigest::random(),
+        ));
+        index(mutated_after, 4, LAST_PRUNED + 2);
+
+        // A node that keeps every object version but prunes checkpoints (restored from a
+        // snapshot, so its objects lower bound is above 0) no longer has the checkpoints of
+        // these versions' transactions. Version 6, created in checkpoint 12: its first index
+        // row is after the last pruned checkpoint and records it. Version 3, written by the last
+        // pruned checkpoint and replaced after a pruned deletion or wrap by version 7 in
+        // checkpoint 12: the first index row records a later version.
+        let checkpoint_pruned = object_version(ObjectID::random(), 6, TransactionDigest::random());
+        write(&checkpoint_pruned);
+        index(checkpoint_pruned.id(), 6, LAST_PRUNED + 2);
+        let rewritten_after = ObjectID::random();
+        write(&object_version(
+            rewritten_after,
+            3,
+            TransactionDigest::random(),
+        ));
+        write(&object_version(
+            rewritten_after,
+            7,
+            TransactionDigest::random(),
+        ));
+        index(rewritten_after, 7, LAST_PRUNED + 2);
+        // Deleted at version 9 in checkpoint 12, after the last pruned checkpoint, and re-created
+        // at version 11 in checkpoint 13, after version 5 written in checkpoint 8. The deleting
+        // transaction's checkpoint is unknown, as when it is above the indexed tip or its effects
+        // are pruned.
+        let removed_then_recreated = ObjectID::random();
+        let before_removal = object_version(removed_then_recreated, 5, TransactionDigest::random());
+        write(&before_removal);
+        index(removed_then_recreated, 5, LAST_PRUNED - 2);
+        finalize(&before_removal, LAST_PRUNED - 2);
+        write_deletion(removed_then_recreated, 9);
+        index(removed_then_recreated, 9, LAST_PRUNED + 2);
+        let recreated = object_version(removed_then_recreated, 11, TransactionDigest::random());
+        write(&recreated);
+        index(removed_then_recreated, 11, LAST_PRUNED + 3);
+        finalize(&recreated, LAST_PRUNED + 3);
+        // Deleted at version 9 in checkpoint 7, re-created at version 10 in checkpoint 8 and
+        // changed to version 11 in checkpoint 9, all at or before the last pruned checkpoint. The
+        // pruner deleted version 10 and compaction dropped it, while the deletion's tombstone
+        // stayed (as with `killswitch_tombstone_pruning`), and only version 11's index row is
+        // left.
+        let recreated_and_pruned = ObjectID::random();
+        write_deletion(recreated_and_pruned, 9);
+        let replaced = object_version(recreated_and_pruned, 11, TransactionDigest::random());
+        write(&replaced);
+        index(recreated_and_pruned, 11, LAST_PRUNED - 1);
+        finalize(&replaced, LAST_PRUNED - 1);
+
+        index_rows.commit().unwrap();
+
+        let found = |reader: &dyn RpcStateReader, object_id, bound: u64| {
+            reader
+                .get_object_lt_or_eq_version(&object_id, SequenceNumber::from_u64(bound))
+                .unwrap()
+                .map(|object| object.version().value())
+        };
+
+        // With nothing pruned there is nothing to check, and the scan's answer stands.
+        assert_eq!(found(&with_indexes, pruned, 2), Some(1));
+
+        tables
+            .set_highest_pruned_checkpoint_without_wb(LAST_PRUNED)
+            .unwrap();
+        // 1 is below the object's version at the last pruned checkpoint.
+        assert_eq!(found(&with_indexes, pruned, 1), None);
+        assert_eq!(found(&with_indexes, pruned, 2), None);
+        assert_eq!(found(&with_indexes, pruned, 3), Some(3));
+        assert_eq!(found(&with_indexes, created.id(), 5), Some(5));
+        assert_eq!(found(&with_indexes, written_before.id(), 4), None);
+        assert_eq!(found(&with_indexes, checkpoint_unknown.id(), 6), None);
+        assert_eq!(found(&with_indexes, checkpoint_pruned.id(), 6), Some(6));
+        assert_eq!(found(&with_indexes, rewritten_after, 5), None);
+        assert_eq!(found(&with_indexes, rewritten_after, 7), Some(7));
+        assert_eq!(found(&with_indexes, mutated_after, 2), Some(2));
+        assert_eq!(found(&with_indexes, mutated_after, 5), Some(4));
+
+        // Tombstones, which `get_object_lt_or_eq_version` reads as no object. One at or above the
+        // object's version at the last pruned checkpoint is kept. With no version there, one is
+        // kept if the object's first index row is after the last pruned checkpoint and records a
+        // version at or below it, and refused if the object has no index row, or the first one
+        // records a later version.
+        let summary = |entry: Option<ObjectOrTombstone>| {
+            entry.map(|entry| match entry {
+                ObjectOrTombstone::Object(object) => (object.version().value(), None),
+                ObjectOrTombstone::Tombstone((_, version, digest)) => {
+                    (version.value(), Some(digest))
+                }
+            })
+        };
+        let entry = |object_id, bound: u64| {
+            summary(
+                with_indexes
+                    .find_object_or_tombstone_lt_or_eq_version(
+                        object_id,
+                        SequenceNumber::from_u64(bound),
+                    )
+                    .unwrap(),
+            )
+        };
+        assert_eq!(entry(deleted_after_live.id(), 2), Some((2, None)));
+        assert_eq!(
+            entry(deleted_after_live.id(), 3),
+            Some((3, Some(ObjectDigest::OBJECT_DIGEST_DELETED))),
+        );
+        assert_eq!(entry(created_and_deleted.id(), 5), Some((5, None)));
+        assert_eq!(
+            entry(created_and_deleted.id(), 6),
+            Some((6, Some(ObjectDigest::OBJECT_DIGEST_DELETED))),
+        );
+        assert_eq!(entry(deleted_unindexed, 4), None);
+        assert_eq!(entry(unwrapped_after, 5), None);
+        assert_eq!(entry(unwrapped_after, 7), Some((7, None)));
+
+        // A `max_version` of 10 selects the deletion at 9. After the last pruned checkpoint it is
+        // kept, though its transaction's checkpoint is unknown: no version after it was pruned.
+        // At or before it, with the version that replaced it pruned, it is refused: that version,
+        // not the deletion, is the answer.
+        assert_eq!(
+            entry(removed_then_recreated, 10),
+            Some((9, Some(ObjectDigest::OBJECT_DIGEST_DELETED))),
+        );
+        assert_eq!(entry(removed_then_recreated, 11), Some((11, None)));
+        assert_eq!(entry(recreated_and_pruned, 10), None);
+        assert_eq!(entry(recreated_and_pruned, 11), Some((11, None)));
+
+        // Exactly a version: the entry at it, checked the same way, and nothing for a version the
+        // object has no entry at, though an older entry is at or above its version at the last
+        // pruned checkpoint. A deletion that may have a pruned version after it is refused.
+        let by_key = |object_id, version: u64| {
+            summary(
+                with_indexes
+                    .get_object_or_tombstone_by_key(&object_id, SequenceNumber::from_u64(version))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(by_key(pruned, 1), None);
+        assert_eq!(by_key(pruned, 3), Some((3, None)));
+        assert_eq!(by_key(mutated_after, 2), Some((2, None)));
+        assert_eq!(by_key(mutated_after, 3), None);
+        assert_eq!(
+            by_key(deleted_after_live.id(), 3),
+            Some((3, Some(ObjectDigest::OBJECT_DIGEST_DELETED))),
+        );
+        assert_eq!(
+            by_key(removed_then_recreated, 9),
+            Some((9, Some(ObjectDigest::OBJECT_DIGEST_DELETED))),
+        );
+        assert_eq!(by_key(recreated_and_pruned, 9), None);
+        assert_eq!(by_key(recreated_and_pruned, 10), None);
+    }
+
+    /// An uncommitted entry is newer than every version below the lower bound, so it is kept
+    /// without reading the lower bound, the indexes, or its transaction's checkpoint.
+    #[test]
+    fn uncommitted_entries_skip_the_lower_bound_check() {
+        let found = FoundObjectOrTombstone {
+            entry: ObjectOrTombstone::Object(object_version(
+                ObjectID::random(),
+                1,
+                TransactionDigest::random(),
+            )),
+            committed: false,
+        };
+        assert!(
+            !may_be_below_objects_lower_bound(
+                &found,
+                || panic!("read the lower bound"),
+                |_| panic!("read the indexes"),
+                |_| panic!("read the transaction's checkpoint"),
+                || panic!("read the first index row"),
+            )
+            .unwrap()
+        );
+    }
+
+    /// A committed tombstone with no version at the last pruned checkpoint is kept only if the
+    /// object's first index row is after that checkpoint and records a version at or below the
+    /// tombstone's.
+    #[test]
+    fn tombstones_without_a_version_at_the_last_pruned_checkpoint() {
+        let found = FoundObjectOrTombstone {
+            entry: ObjectOrTombstone::Tombstone((
+                ObjectID::random(),
+                SequenceNumber::from_u64(5),
+                ObjectDigest::OBJECT_DIGEST_DELETED,
+            )),
+            committed: true,
+        };
+        let may_be_below = |first_indexed_change: Option<(u64, u64)>| {
+            may_be_below_objects_lower_bound(
+                &found,
+                || Ok(LAST_PRUNED + 1),
+                |_| Ok(None),
+                |_| panic!("read the transaction's checkpoint"),
+                || {
+                    Ok(first_indexed_change.map(|(checkpoint, version)| {
+                        (checkpoint, SequenceNumber::from_u64(version))
+                    }))
+                },
+            )
+            .unwrap()
+        };
+        assert!(!may_be_below(Some((LAST_PRUNED + 1, 5))));
+        assert!(!may_be_below(Some((LAST_PRUNED + 1, 4))));
+        assert!(may_be_below(Some((LAST_PRUNED + 1, 6))));
+        assert!(may_be_below(Some((LAST_PRUNED, 4))));
+        assert!(may_be_below(None));
     }
 }

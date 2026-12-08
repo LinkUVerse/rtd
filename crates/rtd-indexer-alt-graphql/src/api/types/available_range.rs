@@ -11,7 +11,6 @@ use async_graphql::registry::MetaType;
 use async_graphql::registry::Registry;
 
 use crate::api::types::checkpoint::Checkpoint;
-use crate::api::types::display::display_history_coverage;
 use crate::error::RpcError;
 use crate::error::bad_user_input;
 use crate::error::feature_unavailable;
@@ -77,25 +76,14 @@ impl AvailableRange {
     ///
     /// The first checkpoint is the max reader_lo of the pipelines match by the AvailableRangeKey.
     /// The last checkpoint is scope.checkpoint_viewed_at.
-    pub(crate) async fn new(
+    pub(crate) fn new(
         ctx: &Context<'_>,
         scope: &Scope,
         available_range_key: AvailableRangeKey,
     ) -> Result<Self, RpcError<Error>> {
         available_range_key.validate(&ctx.schema_env.registry)?;
-        let mut pipelines = BTreeSet::new();
-        collect_pipelines(
-            &available_range_key.type_,
-            available_range_key.field.as_deref(),
-            BTreeSet::from_iter(available_range_key.filters.clone().unwrap_or_default()),
-            &mut pipelines,
-        );
         let watermarks: &Arc<Watermarks> = ctx.data()?;
         let first = available_range_key.reader_lo(watermarks).map_err(upcast)?;
-
-        if pipelines.contains("hist_displays") {
-            display_history_coverage(ctx, scope).await.map_err(upcast)?;
-        }
 
         Ok(Self {
             scope: scope.clone(),
@@ -153,18 +141,8 @@ pub(crate) fn pipeline_unavailable(pipeline: &str) -> RpcError {
     match pipeline {
         "consistent" => feature_unavailable("consistent queries across objects and balances"),
         "cp_sequence_numbers" => feature_unavailable("querying checkpoints"),
-        "ev_emit_mod" => feature_unavailable("querying events by emitting module"),
-        "ev_struct_inst" => feature_unavailable("querying events by type"),
+        "ledger_grpc" => feature_unavailable("listing transactions and events"),
         "obj_versions" => feature_unavailable("querying object versions"),
-        "hist_displays" => feature_unavailable("checkpoint-bound Display history"),
-        "ledger_grpc" => feature_unavailable("Ledger gRPC object contents"),
-        "tx_affected_addresses" => {
-            feature_unavailable("filtering transactions by affected address")
-        }
-        "tx_affected_objects" => feature_unavailable("filtering transactions by affected object"),
-        "tx_calls" => feature_unavailable("filtering transactions by function calls"),
-        "tx_digests" => feature_unavailable("querying transactions"),
-        "tx_kinds" => feature_unavailable("filtering transactions by kind"),
         _ => anyhow!("unrecognized pipeline name: {}", pipeline).into(),
     }
 }
@@ -180,6 +158,7 @@ macro_rules! collect_pipelines {
     )*) => {
         /// Populates `pipelines` with pipeline names by matching the type, field, and filters to their dependent pipelines where data is available.
         /// The mapping is defined in the collect_pipelines! macro innvocation.
+        #[allow(unused_mut)]
         fn collect_pipelines(
             type_: &str,
             field: Option<&str>,
@@ -246,27 +225,9 @@ macro_rules! delegate {
 // - `=> OtherType.field(.., "filterName")`: delegate and add filter constraint
 // - `|pipelines, filters| { ... }`: block of statements operating on pipelines and filters to execute
 collect_pipelines! {
-    MoveValue.[display] |pipelines, _filters| {
-        pipelines.insert("hist_displays".to_string());
-        pipelines.insert("obj_versions".to_string());
-        pipelines.insert("consistent".to_string());
-        pipelines.insert("ledger_grpc".to_string());
-    };
-    ServiceConfig.[displayHistory] |pipelines, _filters| {
-        pipelines.insert("hist_displays".to_string());
-    };
-    Display.[basis, output, errors] => MoveValue.display;
-    DisplayHistoryCapability.[apiVersion, supportedTemplateKinds, coverage] => ServiceConfig.displayHistory;
-    DisplayHistoryCoverage.[genesisDigest, sourceId, generation, firstCheckpoint, lastCheckpoint,
-        lastCheckpointDigest, snapshotCheckpoint, snapshotCheckpointDigest] => ServiceConfig.displayHistory;
-    DisplayV1Basis.[snapshotCheckpoint, objectType, templateId, publishedVersion, sourceCheckpoint,
-        sourceCheckpointDigest, transactionDigest, checkpointTransactionIndex, eventIndex,
-        eventBcsSha256, historyCoverage] => MoveValue.display;
-    DisplayV2Basis.[snapshotCheckpoint, objectType, templateId, objectVersion, objectDigest,
-        sourceCheckpoint, previousTransactionDigest, contentsBcsSha256, historyCoverage] => MoveValue.display;
     Address.[address, addressAt, asTransactionObject] => IAddressable.*;
     Address.[asObject] => IObject.objectAt();
-    Address.[transactions] => Query.transactions(.., "affectedAddress");
+    Address.[transactions] => Query.*;
     Address.[balance, balances, multiGetBalances, objects] => IAddressable.*;
     Address.[defaultNameRecord] => IAddressable.defaultNameRecord;
     Address.[derivedObject, multiGetDerivedObjects] => IAddressable.*;
@@ -274,7 +235,7 @@ collect_pipelines! {
 
     Balance.[coinMetadata] => Query.coinMetadata();
 
-    Checkpoint.[transactions] => Query.transactions(.., "atCheckpoint");
+    Checkpoint.[transactions] => Query.*;
 
     CoinMetadata.[address, addressAt, asTransactionObject] => IAddressable.*;
     CoinMetadata.[balance, balances, multiGetBalances, objects] => IAddressable.*;
@@ -307,7 +268,7 @@ collect_pipelines! {
     Epoch.[coinDenyList] |pipelines, _filters| {
         pipelines.insert("obj_versions".to_string());
     };
-    Epoch.[transactions] => Query.transactions(.., "atCheckpoint");
+    Epoch.[transactions] => Query.*;
 
     IAddressable.[balance, balances, multiGetBalances, objects] |pipelines, _filters| {
         pipelines.insert("consistent".to_string());
@@ -330,7 +291,7 @@ collect_pipelines! {
         pipelines.insert("obj_versions".to_string());
     };
 
-    IObject.[receivedTransactions] => Query.transactions(.., "affectedAddress");
+    IObject.[receivedTransactions] => Query.transactions();
     IObject.[objectAt, objectVersionsAfter, objectVersionsBefore] |pipelines, _filters| {
         pipelines.insert("obj_versions".to_string());
     };
@@ -400,13 +361,8 @@ collect_pipelines! {
     Query.[multiGetDerivedObjects, multiGetDynamicFields, multiGetDynamicObjectFields] |pipelines, _filters| {
         pipelines.insert("obj_versions".to_string());
     };
-    Query.[events] |pipelines, filters| {
-        pipelines.insert("tx_digests".to_string());
-        if filters.contains("module") {
-            pipelines.insert("ev_emit_mod".to_string());
-        } else {
-            pipelines.insert("ev_struct_inst".to_string());
-        }
+    Query.[events] |pipelines, _filters| {
+        pipelines.insert("ledger_grpc".to_string());
     };
     Query.[nameRecord] |pipelines, _filters| {
         pipelines.insert("obj_versions".to_string());
@@ -422,28 +378,8 @@ collect_pipelines! {
     Query.[objectVersions] |pipelines, _filters| {
         pipelines.insert("obj_versions".to_string());
     };
-    // Nested effect changes require both the transaction and object history to
-    // still be retained. An unmapped field otherwise advertises checkpoint 0.
-    TransactionEffects.[objectChanges] |pipelines, _filters| {
-        pipelines.insert("cp_sequence_numbers".to_string());
-        pipelines.insert("tx_digests".to_string());
-        pipelines.insert("obj_versions".to_string());
-    };
-
-    Query.[transactions] |pipelines, filters| {
-        pipelines.insert("cp_sequence_numbers".to_string());
-        pipelines.insert("tx_digests".to_string());
-        if filters.contains("affectedAddress") {
-            pipelines.insert("tx_affected_addresses".to_string());
-        } else if filters.contains("function") {
-            pipelines.insert("tx_calls".to_string());
-        } else if filters.contains("affectedObject") {
-            pipelines.insert("tx_affected_objects".to_string());
-        } else if filters.contains("sentAddress") {
-            pipelines.insert("tx_affected_addresses".to_string());
-        } else if filters.contains("kind") {
-            pipelines.insert("tx_kinds".to_string());
-        }
+    Query.[transactions] |pipelines, _filters| {
+        pipelines.insert("ledger_grpc".to_string());
     };
 }
 
@@ -481,43 +417,6 @@ mod field_piplines_tests {
         assert!(invalid.is_empty());
         let valid = test_collect_pipelines("Address", Some("digests"), BTreeSet::new());
         assert!(valid.is_empty());
-    }
-
-    #[tokio::test]
-    async fn object_changes_use_transaction_and_object_retention() {
-        assert_eq!(
-            test_collect_pipelines("TransactionEffects", Some("objectChanges"), BTreeSet::new()),
-            BTreeSet::from([
-                "cp_sequence_numbers".to_string(),
-                "obj_versions".to_string(),
-                "tx_digests".to_string(),
-            ]),
-        );
-    }
-
-    #[tokio::test]
-    async fn object_changes_cannot_advertise_genesis_when_history_is_missing() {
-        let key = super::AvailableRangeKey {
-            type_: "TransactionEffects".to_owned(),
-            field: Some("objectChanges".to_owned()),
-            filters: None,
-        };
-        let complete = [
-            ("cp_sequence_numbers", 21),
-            ("obj_versions", 21),
-            ("tx_digests", 21),
-        ];
-        for missing in 0..complete.len() {
-            let remaining: Vec<_> = complete
-                .iter()
-                .enumerate()
-                .filter_map(|(index, pipeline)| (index != missing).then_some(*pipeline))
-                .collect();
-            let watermarks = crate::task::watermark::Watermarks::for_test(&remaining);
-            assert!(key.clone().reader_lo(&watermarks).is_err());
-        }
-        let watermarks = crate::task::watermark::Watermarks::for_test(&complete);
-        assert_eq!(key.reader_lo(&watermarks).unwrap(), 0);
     }
 
     /// Helper function that runs a test function with access to the GraphQL schema registry.
@@ -624,7 +523,7 @@ mod field_piplines_tests {
     fn macro_invocation_matches_schema(registry: &Registry) {
         let type_fields = &TYPE_FIELD_DELEGATIONS;
 
-        for ((type_name, field_name), _) in type_fields.iter() {
+        for (type_name, field_name) in type_fields.keys() {
             let fields = match registry.types.get(*type_name) {
                 Some(MetaType::Object { fields, .. } | MetaType::Interface { fields, .. }) => {
                     fields

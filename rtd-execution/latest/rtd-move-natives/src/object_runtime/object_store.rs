@@ -1,13 +1,18 @@
 // Copyright (c) LinkU Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::object_runtime::{fingerprint::ObjectFingerprint, get_all_uids};
+use crate::object_runtime::{
+    BalancesBefore, TrackedContents, fingerprint::ObjectFingerprint, object_contents,
+};
 use move_binary_format::errors::PartialVMResult;
 use move_binary_format::partial_vm_error;
 use move_core_types::{annotated_value as A, runtime_value as R};
-use move_vm_runtime::execution::values::{GlobalValue, StructRef, Value};
+use move_vm_runtime::{
+    execution::values::{GlobalValue, StructRef, Value},
+    shared::views::{SizeConfig, ValueView},
+};
 use std::{
-    collections::{BTreeMap, btree_map},
+    collections::{BTreeMap, BTreeSet, btree_map},
     sync::Arc,
 };
 use rtd_protocol_config::{LimitThresholdCrossed, ProtocolConfig, check_limit_by_meter};
@@ -80,6 +85,8 @@ struct Inner<'a> {
     // cached objects from the resolver. An object might be in this map but not in the store
     // if it's existence was queried, but the value was not used.
     cached_objects: BTreeMap<ObjectID, Option<Object>>,
+    // Total initial abstract size of child values loaded from storage.
+    loaded_child_value_size: u64,
     // whether or not this TX is gas metered
     is_metered: bool,
     // Protocol config used to enforce limits
@@ -88,6 +95,10 @@ struct Inner<'a> {
     metrics: Arc<ExecutionMetrics>,
     // Epoch ID for the current transaction. Used for receiving objects.
     current_epoch_id: EpochId,
+    // Set only when balances are tracked.
+    balances_before: Option<BalancesBefore>,
+    // Set once a test scenario ends a transaction, after which an object can be received again.
+    test_scenario_reset: bool,
 }
 
 // maintains the runtime GlobalValues for child objects and manages the fetching of objects
@@ -114,22 +125,12 @@ pub(crate) enum ObjectResult<V> {
 type LoadedWithMetadataResult<V> = Option<(V, DynamicallyLoadedObjectMetadata)>;
 
 macro_rules! fetch_child_object_unbounded {
-    ($inner:ident, $parent:ident, $child:ident, $parents_root_version:expr, $had_parent_root_version:expr) => {{
+    ($inner:ident, $parent:ident, $child:ident, $parents_root_version:expr) => {{
         let child_opt = $inner
             .resolver
             .read_child_object(&$parent, &$child, $parents_root_version)
             .map_err(|msg| partial_vm_error!(STORAGE_ERROR, "{msg}"))?;
         if let Some(object) = child_opt {
-            // if there was no root version, guard against reading a child object. A newly
-            // created parent should not have a child in storage
-            if !$had_parent_root_version {
-                return Err(partial_vm_error!(
-                    STORAGE_ERROR,
-                    "A new parent {} should not have a child object {}.",
-                    $parent,
-                    $child
-                ));
-            }
             // guard against bugs in `read_child_object`: if it returns a child object such that
             // C.parent != parent, we raise an invariant violation
             match &object.owner {
@@ -177,6 +178,62 @@ macro_rules! fetch_child_object_unbounded {
 }
 
 impl Inner<'_> {
+    /// Returns the contained UIDs, keeping the contents if balances are tracked.
+    fn record_contents(
+        &mut self,
+        id: ObjectID,
+        contents: TrackedContents,
+    ) -> PartialVMResult<BTreeSet<ObjectID>> {
+        match &mut self.balances_before {
+            Some(before) => {
+                let uids = contents.uids.clone();
+                before.record(id, contents)?;
+                Ok(uids)
+            }
+            None => Ok(contents.uids),
+        }
+    }
+
+    /// Records `version` as the root version of `object` and of every UID it contains, failing if
+    /// a contained UID is already recorded in another object.
+    fn record_root_version(
+        &mut self,
+        object: ObjectID,
+        contained_uids: BTreeSet<ObjectID>,
+        version: SequenceNumber,
+    ) -> PartialVMResult<()> {
+        if !contained_uids.contains(&object) {
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "Object {object} does not contain its own UID"
+            ));
+        }
+        for id in contained_uids {
+            let prev = self.root_version.insert(id, version);
+            if let Some(prev) = prev
+                && !self.test_scenario_reset
+            {
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "UID {id} in {object} already has root version {prev}"
+                ));
+            }
+            if id == object {
+                continue;
+            }
+            let prev = self.wrapped_object_containers.insert(id, object);
+            if let Some(prev) = prev
+                && prev != object
+            {
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "UID {id} found in both {prev} and {object}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn receive_object_from_store(
         &self,
         owner: ObjectID,
@@ -246,18 +303,13 @@ impl Inner<'_> {
     ) -> PartialVMResult<CacheMetadata<Option<&MoveObject>>> {
         let cached_objects_count = self.cached_objects.len() as u64;
         let parents_root_version = self.root_version.get(&parent).copied();
-        let had_parent_root_version = parents_root_version.is_some();
-        // if not found, it must be new so it won't have any child objects, thus
-        // we can return SequenceNumber(0) as no child object will be found
-        let parents_root_version = parents_root_version.unwrap_or(SequenceNumber::new());
         let cache_info = if let btree_map::Entry::Vacant(e) = self.cached_objects.entry(child) {
-            let obj_opt = fetch_child_object_unbounded!(
-                self,
-                parent,
-                child,
-                parents_root_version,
-                had_parent_root_version
-            );
+            // A parent without a root version descends from a UID created in this transaction, so
+            // it has no children in storage.
+            let obj_opt = match parents_root_version {
+                Some(v) => fetch_child_object_unbounded!(self, parent, child, v),
+                None => None,
+            };
 
             if let LimitThresholdCrossed::Hard(_, lim) = check_limit_by_meter!(
                 self.is_metered,
@@ -312,6 +364,14 @@ impl Inner<'_> {
     ) -> PartialVMResult<
         ObjectResult<CacheMetadata<(MoveObjectType, GlobalValue, ObjectFingerprint)>>,
     > {
+        let track_balances = self.balances_before.is_some();
+        let size_limit = if self.is_metered {
+            self.protocol_config
+                .object_runtime_max_loaded_child_value_size_as_option()
+        } else {
+            None
+        };
+        let previous_size = self.loaded_child_value_size;
         // retrieve the object from storage if it exists
         let (cache_info, obj_opt) = self.get_or_fetch_object_from_store(parent, child)?;
         let Some(obj) = obj_opt else {
@@ -339,6 +399,26 @@ impl Inner<'_> {
                 ));
             }
         };
+        let loaded_size = if let Some(limit) = size_limit {
+            let size = u64::from(v.abstract_memory_size(&SizeConfig {
+                include_vector_size: true,
+                traverse_references: true,
+            })?);
+            let total = previous_size.saturating_add(size);
+            if total > limit {
+                return Err(partial_vm_error!(
+                    MEMORY_LIMIT_EXCEEDED,
+                    "Object runtime loaded child value size limit ({limit} abstract units) exceeded"
+                )
+                .with_sub_status(
+                    VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_LOADED_VALUE_SIZE_LIMIT_EXCEEDED
+                        as u64,
+                ));
+            }
+            total
+        } else {
+            previous_size
+        };
         // save a fingerprint
         let fingerprint =
             ObjectFingerprint::preexisting(&parent, child_move_type, &v).map_err(|e| {
@@ -358,29 +438,35 @@ impl Inner<'_> {
             }
         };
         // Find all UIDs inside of the value and update the object parent maps
-        let contained_uids =
-            get_all_uids(child_ty_fully_annotated_layout, obj_contents).map_err(|e| {
-                partial_vm_error!(
-                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                    "Failed to find UIDs. ERROR: {e}"
-                )
-            })?;
+        let contents = walk_object_contents(obj, child_ty_fully_annotated_layout, track_balances)
+            .map_err(|e| {
+            partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "Failed to find UIDs. ERROR: {e}"
+            )
+        })?;
+        let contained_uids = self.record_contents(child, contents)?;
+        self.loaded_child_value_size = loaded_size;
         let parents_root_version = self.root_version.get(&parent).copied();
         if let Some(v) = parents_root_version {
-            debug_assert!(contained_uids.contains(&child));
-            for id in contained_uids {
-                self.root_version.insert(id, v);
-                if id != child {
-                    let prev = self.wrapped_object_containers.insert(id, child);
-                    debug_assert!(prev.is_none())
-                }
-            }
+            self.record_root_version(child, contained_uids, v)?;
         }
         Ok(ObjectResult::Loaded((
             cache_info,
             (child_move_type.clone(), global_value, fingerprint),
         )))
     }
+}
+
+fn walk_object_contents(
+    obj: &MoveObject,
+    fully_annotated_layout: &A::MoveTypeLayout,
+    track_balances: bool,
+) -> Result<TrackedContents, String> {
+    let Ok(contents) = object_contents(obj, track_balances, || {
+        Ok::<_, std::convert::Infallible>(Some(fully_annotated_layout))
+    });
+    contents
 }
 
 fn deserialize_move_object(
@@ -414,6 +500,7 @@ impl<'a> ChildObjectStore<'a> {
         protocol_config: &'a ProtocolConfig,
         metrics: Arc<ExecutionMetrics>,
         current_epoch_id: EpochId,
+        balances_before: Option<BalancesBefore>,
     ) -> Self {
         Self {
             inner: Inner {
@@ -421,10 +508,13 @@ impl<'a> ChildObjectStore<'a> {
                 root_version,
                 wrapped_object_containers,
                 cached_objects: BTreeMap::new(),
+                loaded_child_value_size: 0,
                 is_metered,
                 protocol_config,
                 metrics,
                 current_epoch_id,
+                balances_before,
+                test_scenario_reset: false,
             },
             store: BTreeMap::new(),
             config_setting_cache: BTreeMap::new(),
@@ -444,6 +534,26 @@ impl<'a> ChildObjectStore<'a> {
             self.inner.root_version.entry(id).or_insert(v);
         }
         Ok(())
+    }
+
+    /// WARNING! Only for values built from bytes. Recording a UID exempts it from the parent check,
+    /// and its dynamic fields are read at `version`.
+    pub(super) fn record_synthetic_uids_for_arbitrary_values(
+        &mut self,
+        ids: impl IntoIterator<Item = ObjectID>,
+        version: SequenceNumber,
+    ) {
+        for id in ids {
+            self.inner.root_version.entry(id).or_insert(version);
+        }
+    }
+
+    pub(super) fn mark_test_scenario_reset(&mut self) {
+        self.inner.test_scenario_reset = true;
+    }
+
+    pub(super) fn has_root_version(&self, id: &ObjectID) -> bool {
+        self.inner.root_version.contains_key(id)
     }
 
     pub(super) fn receive_object(
@@ -469,20 +579,18 @@ impl<'a> ChildObjectStore<'a> {
                     // Find all UIDs inside of the value and update the object parent maps with the contained
                     // UIDs in the received value. They should all have an upper bound version as the receiving object.
                     // Only do this if we successfully load the object though.
-                    let contained_uids = get_all_uids(child_fully_annotated_layout, obj.contents())
-                        .map_err(|e| {
-                            partial_vm_error!(
-                                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                                "Failed to find UIDs for receiving object. ERROR: {e}"
-                            )
-                        })?;
-                    for id in contained_uids {
-                        self.inner.root_version.insert(id, child_version);
-                        if id != child {
-                            let prev = self.inner.wrapped_object_containers.insert(id, child);
-                            debug_assert!(prev.is_none())
-                        }
-                    }
+                    let track_balances = self.inner.balances_before.is_some();
+                    let contents =
+                        walk_object_contents(&obj, child_fully_annotated_layout, track_balances)
+                            .map_err(|e| {
+                                partial_vm_error!(
+                                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                                    "Failed to find UIDs for receiving object. ERROR: {e}"
+                                )
+                            })?;
+                    let contained_uids = self.inner.record_contents(child, contents)?;
+                    self.inner
+                        .record_root_version(child, contained_uids, child_version)?;
                     (ObjectResult::Loaded((cache_info, v)), obj_meta)
                 }
             },
@@ -677,7 +785,7 @@ impl<'a> ChildObjectStore<'a> {
                 let child_move_type = field_setting_object_type;
                 let inner = &self.inner;
                 let obj_opt =
-                    fetch_child_object_unbounded!(inner, parent, child, SequenceNumber::MAX, true);
+                    fetch_child_object_unbounded!(inner, parent, child, SequenceNumber::MAX);
                 let Some(move_obj) = obj_opt.as_ref().map(|obj| obj.data.try_as_move().unwrap())
                 else {
                     return Ok(ObjectResult::Loaded(None));
@@ -759,6 +867,10 @@ impl<'a> ChildObjectStore<'a> {
 
     pub(super) fn wrapped_object_containers(&self) -> &BTreeMap<ObjectID, ObjectID> {
         &self.inner.wrapped_object_containers
+    }
+
+    pub(super) fn take_balances_before(&mut self) -> Option<BalancesBefore> {
+        self.inner.balances_before.take()
     }
 
     // retrieve the effects for the child objects

@@ -512,6 +512,30 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
             }
         };
 
+        // A per-validator setting cannot vary across a single validator, so a caller that sets
+        // one expects a larger committee.
+        if validators.len() == 1 {
+            const MSG: &str = "is per-validator but the committee has a single validator";
+            assert!(
+                !matches!(
+                    self.supported_protocol_versions_config,
+                    Some(ProtocolVersionsConfig::PerValidator(_))
+                ),
+                "supported protocol versions {MSG}"
+            );
+            assert!(
+                !matches!(
+                    self.global_state_hash_v2_enabled_config,
+                    Some(GlobalStateHashV2EnabledConfig::PerValidator(_))
+                ),
+                "global state hash v2 {MSG}"
+            );
+            assert!(
+                self.peer_deny_sync_config.is_none(),
+                "peer deny sync config {MSG}"
+            );
+        }
+
         let genesis_config = self
             .genesis_config
             .unwrap_or_else(GenesisConfig::for_local_testing);
@@ -527,16 +551,14 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
             for validator in &validators {
                 let account_key: PublicKey = validator.account_key_pair.public();
                 let address = RtdAddress::from(&account_key);
-                // Default local tests fund validators directly. An explicit treasury
-                // can instead own all genesis tokens and fund operators after genesis.
-                let recipient = genesis_config.validator_token_recipient.unwrap_or(address);
+                // Give each validator some gas so they can pay for their transactions.
                 let gas_coin = TokenAllocation {
-                    recipient_address: recipient,
+                    recipient_address: address,
                     amount_mist: DEFAULT_GAS_AMOUNT,
                     staked_with_validator: None,
                 };
                 let stake = TokenAllocation {
-                    recipient_address: recipient,
+                    recipient_address: address,
                     amount_mist: validator.stake,
                     staked_with_validator: Some(address),
                 };
@@ -678,80 +700,6 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
 mod tests {
     use rtd_config::node::Genesis;
 
-    #[tokio::test]
-    async fn explicit_genesis_recipient_owns_validator_gas_and_stake() {
-        use crate::genesis_config::{AccountConfig, DEFAULT_GAS_AMOUNT, GenesisConfig};
-        use rtd_types::base_types::RtdAddress;
-        use rtd_types::gas_coin::GasCoin;
-        use rtd_types::governance::StakedRtd;
-        use rtd_types::object::Owner;
-        use std::num::NonZeroUsize;
-
-        let recipient = RtdAddress::random_for_testing_only();
-        let genesis_config = GenesisConfig {
-            accounts: vec![AccountConfig {
-                address: Some(recipient),
-                gas_amounts: vec![5_200_000_000_000_000],
-            }],
-            validator_token_recipient: Some(recipient),
-            ..Default::default()
-        };
-        let serialized = serde_yaml::to_string(&genesis_config).unwrap();
-        let restored: GenesisConfig = serde_yaml::from_str(&serialized).unwrap();
-        assert_eq!(restored.validator_token_recipient, Some(recipient));
-        let dir = tempfile::TempDir::new().unwrap();
-        let network = crate::network_config_builder::ConfigBuilder::new(&dir)
-            .committee_size(NonZeroUsize::new(2).unwrap())
-            .with_genesis_config(restored)
-            .build();
-        let mut total_gas = 0;
-        let mut stakes = 0;
-        for object in network.genesis.objects() {
-            if let Ok(coin) = GasCoin::try_from(object) {
-                assert_eq!(object.owner, Owner::AddressOwner(recipient));
-                total_gas += coin.value();
-            }
-            if StakedRtd::try_from(object).is_ok() {
-                assert_eq!(object.owner, Owner::AddressOwner(recipient));
-                stakes += 1;
-            }
-        }
-        assert_eq!(total_gas, 5_200_000_000_000_000 + 2 * DEFAULT_GAS_AMOUNT);
-        assert_eq!(stakes, 2);
-    }
-
-    #[tokio::test]
-    async fn omitted_genesis_recipient_preserves_validator_owned_allocations() {
-        use crate::genesis_config::GenesisConfig;
-        use rtd_types::governance::StakedRtd;
-        let value = GenesisConfig::default();
-        let serialized = serde_yaml::to_string(&value).unwrap();
-        assert!(!serialized.contains("validator_token_recipient"));
-        let restored: GenesisConfig = serde_yaml::from_str(&serialized).unwrap();
-        assert!(restored.validator_token_recipient.is_none());
-        let dir = tempfile::TempDir::new().unwrap();
-        let network = crate::network_config_builder::ConfigBuilder::new(&dir)
-            .with_genesis_config(restored)
-            .build();
-        let gas = network
-            .genesis
-            .objects()
-            .iter()
-            .find(|o| o.is_gas_coin())
-            .unwrap();
-        let stake = network
-            .genesis
-            .objects()
-            .iter()
-            .find(|o| StakedRtd::try_from(*o).is_ok())
-            .unwrap();
-        assert_eq!(gas.owner, stake.owner);
-        assert_eq!(
-            gas.owner.get_address_owner_address().unwrap(),
-            network.validator_configs[0].rtd_address()
-        );
-    }
-
     #[test]
     fn serialize_genesis_config_in_place() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -798,16 +746,15 @@ mod tests {
 
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
     use rtd_config::genesis::Genesis;
     use rtd_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
     use rtd_types::epoch_data::EpochData;
     use rtd_types::execution_params::ExecutionOrEarlyError;
-    use rtd_types::gas::RtdGasStatus;
     use rtd_types::in_memory_storage::InMemoryStorage;
     use rtd_types::metrics::ExecutionMetrics;
     use rtd_types::rtd_system_state::RtdSystemStateTrait;
     use rtd_types::transaction::CheckedInputObjects;
-    use std::sync::Arc;
 
     #[test]
     fn roundtrip() {
@@ -863,7 +810,7 @@ mod test {
                 // unsettled withdrawals for it to account for.
                 &rtd_types::accumulator_root::EmptyUnsettledObjectFunds,
                 gas_data,
-                RtdGasStatus::new_unmetered(&protocol_config),
+                0, // reference gas price: unused, the genesis transaction is unmetered
                 kind,
                 None, // compat_args
                 signer,

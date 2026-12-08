@@ -9,9 +9,8 @@ use async_graphql::Result;
 use async_graphql::connection::Connection;
 use fastcrypto::encoding::Base58;
 use fastcrypto::encoding::Encoding;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use prost_types::FieldMask;
-use rtd_indexer_alt_reader::error::is_grpc_dependency_unavailable;
 use rtd_indexer_alt_reader::fullnode_client::Error::GrpcExecutionError;
 use rtd_indexer_alt_reader::fullnode_client::FullnodeClient;
 use rtd_rpc::field::FieldMaskUtil;
@@ -79,7 +78,6 @@ use crate::api::types::zklogin::ZkLoginIntentScope;
 use crate::api::types::zklogin::ZkLoginVerifyResult;
 use crate::error::RpcError;
 use crate::error::bad_user_input;
-use crate::error::dependency_unavailable;
 use crate::error::feature_unavailable;
 use crate::error::upcast;
 use crate::pagination::Page;
@@ -117,19 +115,14 @@ impl Query {
                 }
 
                 Id::DynamicFieldByRef(a, v, d) => {
-                    let Some(object) = Object::fetch_ref(ctx, scope, a, v, d).await? else {
-                        return Ok(None);
-                    };
+                    let object = Object::with_ref(&scope, a, v, d);
                     DynamicField::from_object(&object, ctx)
                         .await?
                         .map(Box::new)
                         .map(Node::DynamicField)
                 }
 
-                Id::Epoch(e) => Epoch::fetch(ctx, scope, Some(e.into()))
-                    .await?
-                    .map(Box::new)
-                    .map(Node::Epoch),
+                Id::Epoch(e) => Some(Node::Epoch(Box::new(Epoch::with_id(scope, e)))),
 
                 Id::MoveObjectByAddress(a) => {
                     let object = Object::with_address(scope, a);
@@ -140,40 +133,28 @@ impl Query {
                 }
 
                 Id::MoveObjectByRef(a, v, d) => {
-                    let Some(object) = Object::fetch_ref(ctx, scope, a, v, d).await? else {
-                        return Ok(None);
-                    };
+                    let object = Object::with_ref(&scope, a, v, d);
                     MoveObject::from_object(&object, ctx)
                         .await?
                         .map(Box::new)
                         .map(Node::MoveObject)
                 }
 
-                Id::MovePackage(a) => {
-                    if let Some(cp) = scope.checkpoint_viewed_at() {
-                        MovePackage::checkpoint_bounded(ctx, scope, a.into(), cp.into())
-                            .await?
-                            .map(Box::new)
-                            .map(Node::MovePackage)
-                    } else {
-                        None
-                    }
+                Id::MovePackage(a) => Some(Node::MovePackage(Box::new(MovePackage::with_address(
+                    scope, a,
+                )))),
+
+                Id::ObjectByAddress(a) => {
+                    Some(Node::Object(Box::new(Object::with_address(scope, a))))
                 }
 
-                Id::ObjectByAddress(a) => Object::latest(ctx, scope, a.into())
-                    .await?
-                    .map(Box::new)
-                    .map(Node::Object),
+                Id::ObjectByRef(a, v, d) => {
+                    Some(Node::Object(Box::new(Object::with_ref(&scope, a, v, d))))
+                }
 
-                Id::ObjectByRef(a, v, d) => Object::fetch_ref(ctx, scope, a, v, d)
-                    .await?
-                    .map(Box::new)
-                    .map(Node::Object),
-
-                Id::Transaction(d) => Transaction::fetch(ctx, scope, d.into())
-                    .await?
-                    .map(Box::new)
-                    .map(Node::Transaction),
+                Id::Transaction(d) => Some(Node::Transaction(Box::new(Transaction::with_digest(
+                    scope, d,
+                )))),
             })
         }
         .await
@@ -358,13 +339,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<AddressKey>,
-    ) -> Result<Vec<Option<Address>>, RpcError<address::Error>> {
+    ) -> Result<Vec<Option<Result<Address, RpcError<address::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let addresses = keys
-            .into_iter()
-            .map(|k| Address::by_key(ctx, scope.clone(), k));
+        let addresses = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { Address::by_key(ctx, scope, key).await.transpose() }
+        });
 
-        try_join_all(addresses).await
+        Ok(join_all(addresses).await)
     }
 
     /// Fetch balances by their addresses and coin types.
@@ -410,13 +392,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<UInt53>,
-    ) -> Result<Vec<Option<Epoch>>, RpcError> {
+    ) -> Result<Vec<Option<Result<Epoch, RpcError>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let epochs = keys
-            .into_iter()
-            .map(|k| Epoch::fetch(ctx, scope.clone(), Some(k)));
+        let epochs = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { Epoch::fetch(ctx, scope, Some(key)).await.transpose() }
+        });
 
-        try_join_all(epochs).await
+        Ok(join_all(epochs).await)
     }
 
     /// Access derived objects under parent objects using their names and optional version bounds.
@@ -426,13 +409,15 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<NameKey>,
-    ) -> Result<Vec<Option<MoveObject>>, RpcError<dynamic_field::Error>> {
+    ) -> Result<Vec<Option<Result<MoveObject, RpcError<dynamic_field::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let objects = keys
-            .into_iter()
-            .map(|key| derived_object::by_key(ctx, scope.clone(), key));
+        // The outer Option lets GraphQL null an individual failed lookup instead of the list.
+        let objects = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { derived_object::by_key(ctx, scope, key).await.transpose() }
+        });
 
-        try_join_all(objects).await
+        Ok(join_all(objects).await)
     }
 
     /// Access dynamic fields on parent objects using their names and optional version bounds.
@@ -442,13 +427,18 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<NameKey>,
-    ) -> Result<Vec<Option<DynamicField>>, RpcError<dynamic_field::Error>> {
+    ) -> Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
         let fields = keys.into_iter().map(|key| {
-            DynamicField::by_key(ctx, scope.clone(), DynamicFieldType::DynamicField, key)
+            let scope = scope.clone();
+            async move {
+                DynamicField::by_key(ctx, scope, DynamicFieldType::DynamicField, key)
+                    .await
+                    .transpose()
+            }
         });
 
-        try_join_all(fields).await
+        Ok(join_all(fields).await)
     }
 
     /// Access dynamic object fields on parent objects using their names and optional version bounds.
@@ -458,13 +448,18 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<NameKey>,
-    ) -> Result<Vec<Option<DynamicField>>, RpcError<dynamic_field::Error>> {
+    ) -> Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
         let fields = keys.into_iter().map(|key| {
-            DynamicField::by_key(ctx, scope.clone(), DynamicFieldType::DynamicObject, key)
+            let scope = scope.clone();
+            async move {
+                DynamicField::by_key(ctx, scope, DynamicFieldType::DynamicObject, key)
+                    .await
+                    .transpose()
+            }
         });
 
-        try_join_all(fields).await
+        Ok(join_all(fields).await)
     }
 
     /// Fetch objects by their keys.
@@ -474,13 +469,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<ObjectKey>,
-    ) -> Result<Vec<Option<Object>>, RpcError<object::Error>> {
+    ) -> Result<Vec<Option<Result<Object, RpcError<object::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let objects = keys
-            .into_iter()
-            .map(|k| Object::by_key(ctx, scope.clone(), k));
+        let objects = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { Object::by_key(ctx, scope, key).await.transpose() }
+        });
 
-        try_join_all(objects).await
+        Ok(join_all(objects).await)
     }
 
     /// Fetch packages by their keys.
@@ -490,13 +486,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<PackageKey>,
-    ) -> Result<Vec<Option<MovePackage>>, RpcError<move_package::Error>> {
+    ) -> Result<Vec<Option<Result<MovePackage, RpcError<move_package::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let packages = keys
-            .into_iter()
-            .map(|k| MovePackage::by_key(ctx, scope.clone(), k));
+        let packages = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { MovePackage::by_key(ctx, scope, key).await.transpose() }
+        });
 
-        try_join_all(packages).await
+        Ok(join_all(packages).await)
     }
 
     /// Fetch transactions by their digests.
@@ -506,13 +503,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<Digest>,
-    ) -> Result<Vec<Option<Transaction>>, RpcError> {
+    ) -> Result<Vec<Option<Result<Transaction, RpcError>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let transactions = keys
-            .into_iter()
-            .map(|d| Transaction::fetch(ctx, scope.clone(), d));
+        let transactions = keys.into_iter().map(|digest| {
+            let scope = scope.clone();
+            async move { Transaction::fetch(ctx, scope, digest).await.transpose() }
+        });
 
-        try_join_all(transactions).await
+        Ok(join_all(transactions).await)
     }
 
     /// Fetch transaction effects by their transactions' digests.
@@ -522,13 +520,18 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<Digest>,
-    ) -> Result<Vec<Option<TransactionEffects>>, RpcError> {
+    ) -> Result<Vec<Option<Result<TransactionEffects, RpcError>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let effects = keys
-            .into_iter()
-            .map(|d| TransactionEffects::fetch(ctx, scope.clone(), d));
+        let effects = keys.into_iter().map(|digest| {
+            let scope = scope.clone();
+            async move {
+                TransactionEffects::fetch(ctx, scope, digest)
+                    .await
+                    .transpose()
+            }
+        });
 
-        try_join_all(effects).await
+        Ok(join_all(effects).await)
     }
 
     /// Fetch types by their string representations.
@@ -540,12 +543,18 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<TypeInput>,
-    ) -> Result<Vec<Option<MoveType>>, RpcError<move_type::Error>> {
-        let types = keys
-            .into_iter()
-            .map(|t| async move { MoveType::canonicalize(t.into(), self.scope(ctx)?).await });
+    ) -> Result<Vec<Option<Result<MoveType, RpcError<move_type::Error>>>>, RpcError> {
+        let scope = self.scope(ctx)?;
+        let types = keys.into_iter().map(|type_| {
+            let scope = scope.clone();
+            async move {
+                MoveType::canonicalize(type_.into(), scope)
+                    .await
+                    .transpose()
+            }
+        });
 
-        try_join_all(types).await
+        Ok(join_all(types).await)
     }
 
     /// Look-up a Name Service NameRecord by its domain name.
@@ -847,7 +856,7 @@ impl Query {
 
     /// Simulate a transaction to preview its effects without executing it on chain.
     ///
-    /// Accepts a JSON transaction matching the RTD gRPC `Transaction` schema.
+    /// Accepts a JSON transaction matching the [Rtd gRPC API schema](https://docs.rtd.io/references/fullnode-protocol#rtd-rpc-v2-Transaction).
     /// The JSON format allows for partial transaction specification where certain fields can be automatically resolved by the server.
     ///
     /// Alternatively, for already serialized transactions, you can pass BCS-encoded data:
@@ -915,9 +924,6 @@ impl Query {
                     status.message().to_string(),
                 )))
             }
-            Err(GrpcExecutionError(status)) if is_grpc_dependency_unavailable(&status) => {
-                Err(dependency_unavailable("Full Node"))
-            }
             Err(other_error) => Err(anyhow!(other_error)
                 .context("Failed to simulate transaction")
                 .into()),
@@ -926,8 +932,8 @@ impl Query {
 
     /// Verify a signature is from the given `author`.
     ///
-    /// Supports all signature types: Ed25519, Secp256k1, Secp256r1, MultiSig, ZkLogin, and
-    /// Passkey.
+    /// Supports all signature types: Ed25519, Secp256k1, Secp256r1, MultiSig, ZkLogin, Passkey,
+    /// and ML-DSA-65.
     ///
     /// Returns successfully if the signature is valid. If the signature is invalid, returns an
     /// error with the reason for the failure.
@@ -937,6 +943,9 @@ impl Query {
     /// - `intentScope` indicates whether `message` is to be parsed as a personal message or
     ///   `TransactionData`.
     /// - `author` is the signer's address.
+    /// - `checkAddressAliases`, if true, requires the signer to be one of `author`'s address aliases
+    ///   as of the checkpoint being viewed (or `author` itself, if it has none configured). Defaults
+    ///   to false.
     async fn verify_signature(
         &self,
         ctx: &Context<'_>,
@@ -944,6 +953,7 @@ impl Query {
         signature: Base64,
         intent_scope: IntentScope,
         author: RtdAddress,
+        check_address_aliases: Option<bool>,
     ) -> Option<Result<SignatureVerifyResult, RpcError<signature_verify::Error>>> {
         Some(
             async {
@@ -954,6 +964,7 @@ impl Query {
                     signature,
                     intent_scope,
                     author,
+                    check_address_aliases.unwrap_or(false),
                 )
                 .await
             }

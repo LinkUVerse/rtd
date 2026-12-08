@@ -8,12 +8,12 @@ envs:
     rpc: "http://bogus.invalid/"
     ws: ~
     basic_auth: ~
-    chain_id: 01234567
+    chain_id: 4c78adac
   - alias: mainnet
     rpc: "http://bogus.invalid/"
     ws: ~
     basic_auth: ~
-    chain_id: 89abcdef
+    chain_id: 35834a8a
   - alias: devnet
     rpc: "http://bogus.invalid/"
     ws: ~

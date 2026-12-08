@@ -6,6 +6,7 @@ module rtd_system::validator_set;
 use rtd::bag::{Self, Bag};
 use rtd::balance::Balance;
 use rtd::event;
+use rtd::hash;
 use rtd::priority_queue as pq;
 use rtd::rtd::RTD;
 use rtd::table::{Self, Table};
@@ -43,6 +44,8 @@ const EValidatorSetEmpty: u64 = 13;
 const EInvalidCap: u64 = 101;
 const EInvalidValidatorSelector: u64 = 14;
 const EAlreadyValidator: u64 = 15;
+/// A validator already has the post-quantum public key, as a current key or as a staged key.
+const EDuplicatePqPubkey: u64 = 16;
 
 // same as in rtd_system
 const ACTIVE_VALIDATOR_ONLY: u8 = 1;
@@ -192,6 +195,17 @@ public(package) fun request_add_validator_candidate(
     self.validator_candidates.add(validator.rtd_address(), validator.wrap_v1(ctx));
 }
 
+/// The key in `ValidatorSet.extra_fields` of a post-quantum public key that a candidate, pending
+/// or active validator has, as a current key or as a staged key. The value is the address of
+/// that validator.
+///
+/// The entries make a post-quantum public key unique among validators and among the roles of
+/// one validator. `pubkey_hash` is the Blake2b-256 hash of the key, because the key is about
+/// 2 KB.
+public struct RegisteredPqPubkey has copy, drop, store {
+    pubkey_hash: vector<u8>,
+}
+
 /// Called by `rtd_system` to remove a validator candidate, and move them to `inactive_validators`.
 public(package) fun request_remove_validator_candidate(
     self: &mut ValidatorSet,
@@ -201,6 +215,7 @@ public(package) fun request_remove_validator_candidate(
     assert!(self.validator_candidates.contains(validator_address), ENotValidatorCandidate);
     let mut validator = self.validator_candidates.remove(validator_address).destroy();
     assert!(validator.is_preactive(), EValidatorNotCandidate);
+    validator.pq_pubkeys().do!(|pubkey| self.unregister_pq_pubkey(pubkey));
 
     let staking_pool_id = validator.staking_pool_id();
 
@@ -234,7 +249,7 @@ fun can_join(self: &ValidatorSet, stake: u64, ctx: &TxContext): bool {
     let (min_joining_voting_power, _, _) = self.get_voting_power_thresholds(ctx);
 
     // if the validator will have at least `min_joining_voting_power` after joining, they can join.
-    // Preserve the inherited voting-power admission formula until RTD defines its own proposal.
+    // this formula comes from SIP-39: https://github.com/rtd-foundation/sips/blob/main/sips/sip-39.md
     let future_total_stake = self.total_stake + stake;
     let future_validator_voting_power = voting_power::derive_raw_voting_power(
         stake,
@@ -251,7 +266,7 @@ fun get_voting_power_thresholds(self: &ValidatorSet, ctx: &TxContext): (u64, u64
         else ctx.epoch() + 1
     };
 
-    // Preserve the inherited three-phase thresholds until RTD defines its own proposal.
+    // these numbers come from SIP-39: https://github.com/rtd-foundation/sips/blob/main/sips/sip-39.md
     let curr_epoch = ctx.epoch();
     if (curr_epoch < start_epoch + PHASE_LENGTH) (12, 8, 4) // phase 1
     else if (curr_epoch < start_epoch + (2 * PHASE_LENGTH)) (6, 4, 2) // phase 2
@@ -480,7 +495,12 @@ public(package) fun advance_epoch(
 
     // At this point, self.active_validators are updated for next epoch.
     // Now we process the staged validator metadata.
-    self.active_validators.do_mut!(|v| v.effectuate_staged_metadata());
+    let mut replaced_pq_pubkeys = vector[];
+    self.active_validators.do_mut!(|v| {
+        v.effectuate_staged_metadata();
+        replaced_pq_pubkeys.append(v.effectuate_staged_pq_pubkeys());
+    });
+    replaced_pq_pubkeys.do!(|pubkey| self.unregister_pq_pubkey(pubkey));
 }
 
 /// This function does the following:
@@ -846,6 +866,54 @@ public(package) fun pending_validator_mut(
     &mut self.pending_active_validators[idx]
 }
 
+/// Update the post-quantum public key that the active validator `ctx.sender()` has in `role`,
+/// taking effects from next epoch.
+public(package) fun update_validator_next_epoch_pq_pubkey(
+    self: &mut ValidatorSet,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    let validator_address = ctx.sender();
+    let replaced = self
+        .active_validator_mut(validator_address)
+        .update_next_epoch_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.unregister_pq_pubkey(pubkey));
+    self.register_pq_pubkey(pubkey, validator_address);
+}
+
+/// Update the post-quantum public key that the candidate validator `ctx.sender()` has in `role`.
+public(package) fun update_candidate_validator_pq_pubkey(
+    self: &mut ValidatorSet,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    let validator_address = ctx.sender();
+    let replaced = self
+        .candidate_validator_mut(validator_address)
+        .update_candidate_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.unregister_pq_pubkey(pubkey));
+    self.register_pq_pubkey(pubkey, validator_address);
+}
+
+fun register_pq_pubkey(self: &mut ValidatorSet, pubkey: vector<u8>, validator_address: address) {
+    let key = RegisteredPqPubkey { pubkey_hash: hash::blake2b256(&pubkey) };
+    assert!(!self.extra_fields.contains(key), EDuplicatePqPubkey);
+    self.extra_fields.add(key, validator_address);
+}
+
+fun unregister_pq_pubkey(self: &mut ValidatorSet, pubkey: vector<u8>) {
+    let key = RegisteredPqPubkey { pubkey_hash: hash::blake2b256(&pubkey) };
+    // The epoch change calls this function, and an abort there puts the network in safe mode.
+    // A missing entry is therefore not an error.
+    if (self.extra_fields.contains(key)) {
+        self.extra_fields.remove<_, address>(key);
+    }
+}
+
 /// Get mutable reference to a candidate validator by address.
 public(package) fun candidate_validator(self: &mut ValidatorSet, validator: address): &Validator {
     assert!(self.validator_candidates.contains(validator), ENotValidatorCandidate);
@@ -957,6 +1025,7 @@ fun process_validator_departure(
     };
 
     clean_report_records_leaving_validator(validator_report_records, validator_address);
+    validator.pq_pubkeys().do!(|pubkey| self.unregister_pq_pubkey(pubkey));
 
     event::emit(ValidatorLeaveEvent {
         epoch: new_epoch,
@@ -1097,6 +1166,8 @@ fun compute_unadjusted_reward_distribution(
 ): (vector<u64>, vector<u64>) {
     let mut staking_reward_amounts = vector[];
     let mut storage_fund_reward_amounts = vector[];
+    let length = validators.length();
+    let storage_fund_reward_per_validator = total_storage_fund_reward / length;
     validators.do_ref!(|validator| {
         // Integer divisions will truncate the results. Because of this, we expect that at the end
         // there will be some reward remaining in `total_staking_reward`.
@@ -1104,14 +1175,8 @@ fun compute_unadjusted_reward_distribution(
         let voting_power = validator.voting_power();
         let reward_amount = mul_div!(voting_power, total_staking_reward, total_voting_power);
         staking_reward_amounts.push_back(reward_amount);
-        // Storage fund rewards are split by the same voting power as staking rewards. Splitting
-        // them per validator instead would reward splitting one stake across many validators.
-        let storage_fund_reward_amount = mul_div!(
-            voting_power,
-            total_storage_fund_reward,
-            total_voting_power,
-        );
-        storage_fund_reward_amounts.push_back(storage_fund_reward_amount);
+        // Storage fund's share of the rewards are equally distributed among validators.
+        storage_fund_reward_amounts.push_back(storage_fund_reward_per_validator);
     });
     (staking_reward_amounts, storage_fund_reward_amounts)
 }
@@ -1136,6 +1201,7 @@ fun compute_adjusted_reward_distribution(
     let mut adjusted_storage_fund_reward_amounts = vector[];
 
     let length = validators.length();
+    let num_unslashed_validators = length - individual_staking_reward_adjustments.length();
 
     length.do!(|i| {
         let validator = &validators[i];
@@ -1174,13 +1240,8 @@ fun compute_adjusted_reward_distribution(
             let adjustment = individual_storage_fund_reward_adjustments[&i];
             unadjusted_storage_fund_reward_amount - adjustment
         } else {
-            // Otherwise the slashed rewards should be distributed among the unslashed
-            // validators in proportion to their voting power.
-            let adjustment = mul_div!(
-                total_storage_fund_reward_adjustment,
-                voting_power,
-                total_unslashed_validator_voting_power,
-            );
+            // Otherwise the slashed rewards should be equally distributed among the unslashed validators.
+            let adjustment = total_storage_fund_reward_adjustment / num_unslashed_validators;
             unadjusted_storage_fund_reward_amount + adjustment
         };
         adjusted_storage_fund_reward_amounts.push_back(adjusted_storage_fund_reward_amount);

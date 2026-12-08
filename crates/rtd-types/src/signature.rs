@@ -30,7 +30,7 @@ use serde::Serialize;
 use shared_crypto::intent::IntentMessage;
 use std::hash::Hash;
 use std::sync::Arc;
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct VerifyParams {
     // map from JwkId (iss, kid) => JWK
     pub oidc_provider_jwks: ImHashMap<JwkId, JWK>,
@@ -46,6 +46,33 @@ pub struct VerifyParams {
     pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
     pub additional_multisig_checks: bool,
     pub validate_zklogin_public_identifier: bool,
+    pub secp256r1_strict_public_keys: bool,
+}
+
+/// For verifiers with no protocol config, like keytool. Every bool flag but
+/// `secp256r1_strict_public_keys` is on, as on mainnet, plus ML-DSA-65, so a
+/// pass means the signature is valid, not that a network accepts the scheme.
+/// A zkLogin proof still cannot verify with these alone, since the JWK map is
+/// empty. Validators take the flags from the protocol config.
+impl Default for VerifyParams {
+    fn default() -> Self {
+        Self {
+            oidc_provider_jwks: Default::default(),
+            supported_providers: Default::default(),
+            zk_login_env: Default::default(),
+            zklogin_circuit_mode: 0,
+            verify_legacy_zklogin_address: true,
+            accept_zklogin_in_multisig: true,
+            accept_passkey_in_multisig: true,
+            accept_mldsa65_in_multisig: true,
+            // No bound: these callers may not have the current epoch.
+            zklogin_max_epoch_upper_bound_delta: None,
+            additional_multisig_checks: true,
+            validate_zklogin_public_identifier: true,
+            // Off: keys accepted before the flag must still verify.
+            secp256r1_strict_public_keys: false,
+        }
+    }
 }
 
 impl VerifyParams {
@@ -73,17 +100,68 @@ impl VerifyParams {
             zklogin_max_epoch_upper_bound_delta,
             additional_multisig_checks,
             validate_zklogin_public_identifier,
+            secp256r1_strict_public_keys: false,
         }
     }
 
     /// Whether ML-DSA-65 signatures are accepted, standalone or as a multisig
-    /// member. Off by default: only the validator path turns it on, from the
-    /// `mldsa65_auth` protocol flag, so client-side verifiers match validators
-    /// until the scheme is enabled.
+    /// member. Validators set it from the `mldsa65_auth` protocol flag.
     pub fn with_mldsa65_in_multisig(mut self, accept: bool) -> Self {
         self.accept_mldsa65_in_multisig = accept;
         self
     }
+
+    /// Whether secp256r1 public keys in the SEC1 compact encoding are rejected. Set from the
+    /// `secp256r1_strict_public_keys` protocol flag.
+    pub fn with_secp256r1_strict_public_keys(mut self, strict: bool) -> Self {
+        self.secp256r1_strict_public_keys = strict;
+        self
+    }
+
+    /// Parse a secp256r1 public key, rejecting the SEC1 compact encoding if
+    /// `secp256r1_strict_public_keys` is set.
+    pub(crate) fn parse_secp256r1_public_key(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Secp256r1PublicKey, FastCryptoError> {
+        if self.secp256r1_strict_public_keys {
+            Secp256r1PublicKey::from_bytes_strict(bytes)
+        } else {
+            Secp256r1PublicKey::from_bytes(bytes)
+        }
+    }
+
+    /// If `secp256r1_strict_public_keys` is set, reject `pk` if it was parsed from the SEC1 compact
+    /// encoding.
+    pub(crate) fn reject_compact_secp256r1_key(&self, pk: &Secp256r1PublicKey) -> RtdResult {
+        self.reject_compact_secp256r1_key_bytes(pk.as_ref())
+    }
+
+    /// If `secp256r1_strict_public_keys` is set, reject `signature` if it is a secp256r1 signature
+    /// whose public key is in the SEC1 compact encoding.
+    pub(crate) fn reject_compact_signature_key(&self, signature: &Signature) -> RtdResult {
+        if signature.scheme() == SignatureScheme::Secp256r1 {
+            self.reject_compact_secp256r1_key_bytes(signature.public_key_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// This function does the same check as [Self::reject_compact_secp256r1_key] on bytes that the
+    /// caller knows to be a secp256r1 public key. It does not parse the bytes.
+    fn reject_compact_secp256r1_key_bytes(&self, bytes: &[u8]) -> RtdResult {
+        if self.secp256r1_strict_public_keys && is_compact_encoding(bytes) {
+            return Err(RtdErrorKind::InvalidSignature {
+                error: "secp256r1 public key in the SEC1 compact encoding".to_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn is_compact_encoding(bytes: &[u8]) -> bool {
+    const SEC1_COMPACT_TAG: u8 = 0x05;
+    bytes.first() == Some(&SEC1_COMPACT_TAG)
 }
 
 /// A lightweight trait that all members of [enum GenericSignature] implement.
@@ -375,6 +453,7 @@ impl AuthenticatorTrait for Signature {
             }
             .into());
         }
+        verify_params.reject_compact_signature_key(self)?;
         self.verify_secure(value, author, self.scheme())
     }
 }

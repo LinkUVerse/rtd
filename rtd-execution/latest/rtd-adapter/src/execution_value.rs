@@ -1,9 +1,17 @@
 // Copyright (c) LinkU Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use rtd_types::storage::{ImplicitSystemObjectResolver, RuntimeObjectResolver, Storage};
+use rtd_types::{
+    base_types::SequenceNumber,
+    storage::{ImplicitSystemObjectResolver, RuntimeObjectResolver, Storage},
+};
 
 /// Interface with the store necessary to execute a programmable transaction
-pub trait ExecutionState: Storage + RuntimeObjectResolver + ImplicitSystemObjectResolver {}
+pub trait ExecutionState: Storage + RuntimeObjectResolver + ImplicitSystemObjectResolver {
+    /// The version given to every object the transaction writes.
+    fn lamport_timestamp(&self) -> SequenceNumber;
 
-impl<T> ExecutionState for T where T: Storage + RuntimeObjectResolver + ImplicitSystemObjectResolver {}
+    /// The FreezeList version this transaction was sequenced against, recording the read for
+    /// effects. `None` when no version was assigned.
+    fn freeze_list_version(&self) -> Option<SequenceNumber>;
+}

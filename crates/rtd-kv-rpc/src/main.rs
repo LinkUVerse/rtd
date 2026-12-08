@@ -6,8 +6,11 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::get;
 use clap::Parser;
+use rtd_kv_rpc::Health;
 use rtd_kv_rpc::KvRpcConfig;
 use rtd_kv_rpc::KvRpcServer;
 use rtd_kv_rpc::ServerConfig;
@@ -19,7 +22,7 @@ bin_version::bin_version!();
 #[derive(Parser)]
 struct App {
     /// Path to a TOML config file ([`KvRpcConfig`]). New tunables (concurrency,
-    /// scan budgets, per-endpoint list limits, List APIs) are configured here.
+    /// scan budgets, per-endpoint list limits) are configured here.
     /// Run with --config-schema to print the file format.
     #[clap(long, value_name = "PATH", conflicts_with = "config_path")]
     config: Option<PathBuf>,
@@ -35,11 +38,11 @@ struct App {
     // The flags below are deprecated. They remain for backwards compatibility:
     // each takes precedence over the config file when set, and logs a
     // deprecation warning. Prefer setting them in the config file.
-    /// (deprecated, unsupported) Cloud credentials are rejected by the
-    /// self-hosted HBase gateway client.
+    /// (deprecated) Path to GCP service account JSON key file. If not provided,
+    /// uses Application Default Credentials.
     #[clap(long)]
     credentials: Option<String>,
-    /// (deprecated) Logical self-hosted HBase instance id.
+    /// (deprecated) BigTable instance id.
     instance_id: Option<String>,
     /// (deprecated) gRPC listen address.
     address: Option<String>,
@@ -53,15 +56,17 @@ struct App {
     /// (deprecated) PEM TLS private key path.
     #[clap(long = "tls-key")]
     tls_key: Option<String>,
-    /// (deprecated) Logical self-hosted HBase project id.
+    /// (deprecated) GCP project id for the BigTable instance.
     #[clap(long = "bigtable-project")]
     bigtable_project: Option<String>,
     /// (deprecated)
     #[clap(long = "app-profile-id")]
     app_profile_id: Option<String>,
     /// (deprecated, ignored) Pipeline watermark to include in GetServiceInfo
-    /// checkpoint height. The set is now derived from the `enable-list-apis`
-    /// config field.
+    /// checkpoint height. The set always includes the List API pipelines, plus
+    /// the object versions index and object tombstones when
+    /// `enable-object-at-checkpoint` is on, and the protocol configs v2 pipeline
+    /// when `enable-protocol-configs-v2` is on.
     #[clap(
         long = "watermark-pipeline",
         value_name = "PIPELINE",
@@ -141,14 +146,6 @@ fn apply_deprecated_overrides(app: App, config: &mut KvRpcConfig) {
         &mut config.bigtable_max_pool_size,
     );
 
-    if config.enable_experimental_query_apis.is_some() {
-        tracing::warn!(
-            "the `enable-experimental-query-apis` config field is deprecated and \
-             will be removed; it is still honored, but rename it to \
-             `enable-list-apis`"
-        );
-    }
-
     // Named in the warning only, so an operator can see exactly which entries
     // stopped having an effect; nothing reads the value.
     let ignored_pipelines: Vec<&str> = config
@@ -162,13 +159,22 @@ fn apply_deprecated_overrides(app: App, config: &mut KvRpcConfig) {
         tracing::warn!(
             pipelines = ?ignored_pipelines,
             "`watermark-pipeline` is deprecated and ignored; the GetServiceInfo \
-             watermark set is derived from `enable-list-apis`"
+             watermark set always includes the List API pipelines, plus the object \
+             versions index and object tombstones when `enable-object-at-checkpoint` is on, \
+             and the protocol configs v2 pipeline when `enable-protocol-configs-v2` is on"
         );
     }
 }
 
-async fn health_check() -> &'static str {
-    "OK"
+async fn health_check(State(health): State<Health>) -> (StatusCode, &'static str) {
+    if health.is_ready() {
+        (StatusCode::OK, "OK")
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "served checkpoint not known yet",
+        )
+    }
 }
 
 #[tokio::main]
@@ -209,7 +215,7 @@ async fn main() -> Result<()> {
     let registry = registry_service.default_registry();
     linku_metrics::init_metrics(&registry);
 
-    let server = KvRpcServer::new_with_genesis_timeout(
+    let server = KvRpcServer::new(
         instance_id,
         config.bigtable_project.clone(),
         config.app_profile_id.clone(),
@@ -218,31 +224,34 @@ async fn main() -> Result<()> {
         &registry,
         config.credentials.clone(),
         config.pool_config(),
+        config.read_rows_retry(),
         config.ledger_history(),
         config.request_bigtable_concurrency(),
+        config.monotonic_read_wait_timeout(),
         config.stages(),
-        config.enable_list_apis(),
-        config.genesis_wait_timeout(),
+        config.watermark_source(),
+        config.alpha_features(),
     )
-    .await?
-    .with_monotonic_read_wait_timeout(config.monotonic_read_wait_timeout());
+    .await?;
 
     let server_config = ServerConfig {
         tls_identity: config.tls_identity()?,
-        tls_client_ca: config.tls_client_ca()?,
         metrics_registry: Some(registry),
         enable_reflection: true,
         plaintext_address: config.plaintext_address().map(str::parse).transpose()?,
     };
 
-    let health_listener = tokio::net::TcpListener::bind(config.health_address())
-        .await
-        .with_context(|| format!("can't bind health endpoint at {}", config.health_address()))?;
+    let health = server.health();
     tokio::spawn(async move {
-        let web_server = Router::new().route("/health", get(health_check));
-        axum::serve(health_listener, web_server.into_make_service())
+        let web_server = Router::new()
+            .route("/health", get(health_check))
+            .with_state(health);
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:8081")
             .await
-            .expect("health check service failed");
+            .expect("can't bind to the healthcheck port");
+        axum::serve(listener, web_server.into_make_service())
+            .await
+            .expect("healh check service failed");
     });
 
     let addr = config.address().parse()?;

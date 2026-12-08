@@ -26,6 +26,7 @@ Rtd object identifiers
 -  [Function `bridge`](#rtd_object_bridge)
 -  [Function `address_alias_state`](#rtd_object_address_alias_state)
 -  [Function `forwarding_address_registry`](#rtd_object_forwarding_address_registry)
+-  [Function `freeze_list`](#rtd_object_freeze_list)
 -  [Function `uid_as_inner`](#rtd_object_uid_as_inner)
 -  [Function `uid_to_inner`](#rtd_object_uid_to_inner)
 -  [Function `uid_to_bytes`](#rtd_object_uid_to_bytes)
@@ -44,14 +45,14 @@ Rtd object identifiers
 -  [Function `is_shared_input_impl`](#rtd_object_is_shared_input_impl)
 
 
-<pre><code><b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
-<b>use</b> <a href="../rtd/hex.md#rtd_hex">rtd::hex</a>;
-<b>use</b> <a href="../rtd/tx_context.md#rtd_tx_context">rtd::tx_context</a>;
-<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
+<pre><code><b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
 <b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
 <b>use</b> <a href="../std/option.md#std_option">std::option</a>;
 <b>use</b> <a href="../std/string.md#std_string">std::string</a>;
 <b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
+<b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
+<b>use</b> <a href="../rtd/hex.md#rtd_hex">rtd::hex</a>;
+<b>use</b> <a href="../rtd/tx_context.md#rtd_tx_context">rtd::tx_context</a>;
 </code></pre>
 
 
@@ -231,6 +232,16 @@ The hardcoded ID for the singleton ForwardingAddressRegistry object.
 
 
 <pre><code><b>const</b> <a href="../rtd/object.md#rtd_object_RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID">RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID</a>: <b>address</b> = 0xfa;
+</code></pre>
+
+
+
+<a name="rtd_object_RTD_FREEZE_LIST_OBJECT_ID"></a>
+
+The hardcoded ID for the singleton FreezeList object.
+
+
+<pre><code><b>const</b> <a href="../rtd/object.md#rtd_object_RTD_FREEZE_LIST_OBJECT_ID">RTD_FREEZE_LIST_OBJECT_ID</a>: <b>address</b> = 0xcf;
 </code></pre>
 
 
@@ -716,6 +727,34 @@ This should only be called once from <code><a href="../rtd/forwarding_address.md
 <pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/object.md#rtd_object_forwarding_address_registry">forwarding_address_registry</a>(): <a href="../rtd/object.md#rtd_object_UID">UID</a> {
     <a href="../rtd/object.md#rtd_object_UID">UID</a> {
         <a href="../rtd/object.md#rtd_object_id">id</a>: <a href="../rtd/object.md#rtd_object_ID">ID</a> { bytes: <a href="../rtd/object.md#rtd_object_RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID">RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID</a> },
+    }
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_object_freeze_list"></a>
+
+## Function `freeze_list`
+
+Create the <code><a href="../rtd/object.md#rtd_object_UID">UID</a></code> for the singleton <code>FreezeList</code> object.
+This should only be called once from <code><a href="../rtd/coin_regulation.md#rtd_coin_regulation">coin_regulation</a></code>.
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/object.md#rtd_object_freeze_list">freeze_list</a>(): <a href="../rtd/object.md#rtd_object_UID">rtd::object::UID</a>
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/object.md#rtd_object_freeze_list">freeze_list</a>(): <a href="../rtd/object.md#rtd_object_UID">UID</a> {
+    <a href="../rtd/object.md#rtd_object_UID">UID</a> {
+        <a href="../rtd/object.md#rtd_object_id">id</a>: <a href="../rtd/object.md#rtd_object_ID">ID</a> { bytes: <a href="../rtd/object.md#rtd_object_RTD_FREEZE_LIST_OBJECT_ID">RTD_FREEZE_LIST_OBJECT_ID</a> },
     }
 }
 </code></pre>

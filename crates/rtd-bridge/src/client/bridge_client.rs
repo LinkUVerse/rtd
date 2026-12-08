@@ -318,7 +318,7 @@ mod tests {
         assert!(client.base_url.is_some());
 
         // Ok
-        authority.base_url = "https://bridge.example.invalid".to_string();
+        authority.base_url = "https://foo.suibridge.io".to_string();
         let committee = Arc::new(BridgeCommittee::new(vec![authority.clone()]).unwrap());
         let client = BridgeClient::new(pubkey_bytes.clone(), committee.clone()).unwrap();
         assert!(client.base_url.is_some());

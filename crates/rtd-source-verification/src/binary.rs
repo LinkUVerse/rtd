@@ -13,6 +13,7 @@ use tar::Archive;
 use tracing::debug;
 
 use crate::error::Error;
+use crate::toolchain_version;
 
 const CURRENT_COMPILER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -23,6 +24,12 @@ const CURRENT_COMPILER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (avoiding a redundant download of the version already in hand). This is also the precache /
 /// warm entry point: calling it ahead of time populates the cache so later runs need no network.
 pub fn ensure_binary(version: &str) -> Result<PathBuf, Error> {
+    ensure_binary_in(&binary_cache_dir(), version)
+}
+
+fn ensure_binary_in(cache_root: &Path, version: &str) -> Result<PathBuf, Error> {
+    toolchain_version::parse(version)?;
+
     if version == CURRENT_COMPILER_VERSION {
         return std::env::current_exe().map_err(|e| Error::BinaryDownload {
             version: version.to_string(),
@@ -33,7 +40,6 @@ pub fn ensure_binary(version: &str) -> Result<PathBuf, Error> {
     let platform = detect_platform(version)?;
     let binary_name = platform.binary_name();
 
-    let cache_root = binary_cache_dir();
     let version_dir = cache_root.join(version);
     let canonical = version_dir.join("target").join("release").join(binary_name);
 
@@ -46,7 +52,7 @@ pub fn ensure_binary(version: &str) -> Result<PathBuf, Error> {
         version,
         platform.artifact_str(),
         binary_name,
-        &cache_root,
+        cache_root,
         &version_dir,
     )
     .map_err(|e| Error::BinaryDownload {
@@ -55,7 +61,7 @@ pub fn ensure_binary(version: &str) -> Result<PathBuf, Error> {
     })?;
 
     touch_last_used(&version_dir);
-    evict_stale(&cache_root, cache_limit());
+    evict_stale(cache_root, cache_limit());
 
     Ok(canonical)
 }
@@ -184,26 +190,26 @@ fn download_and_install(
 /// Download the `rtd` release tarball for `version` and stream it, extracting only the `rtd` binary
 /// to `dest`.
 fn stream_rtd_binary(version: &str, platform: &str, dest: &Path) -> anyhow::Result<()> {
-    if let Some(tarball) = rtdup_cached_tarball(version, platform) {
-        debug!("reusing rtdup's cached release at {}", tarball.display());
-        let reader = fs::File::open(&tarball).context("opening rtdup's cached release")?;
+    if let Some(tarball) = suiup_cached_tarball(version, platform) {
+        debug!("reusing suiup's cached release at {}", tarball.display());
+        let reader = fs::File::open(&tarball).context("opening suiup's cached release")?;
         return extract_rtd_from_stream(reader, version, platform, dest);
     }
     let reader = download_reader(version, platform)?;
     extract_rtd_from_stream(reader, version, platform, dest)
 }
 
-/// The path to a `rtd` release tarball already cached by `rtdup`, if one exists. `rtdup` keeps
-/// release archives under `<cache-dir>/rtdup/releases/rtd-<net>-v<version>-<platform>.tgz`; reusing
+/// The path to a `rtd` release tarball already cached by `suiup`, if one exists. `suiup` keeps
+/// release archives under `<cache-dir>/suiup/releases/rtd-<net>-v<version>-<platform>.tgz`; reusing
 /// one avoids re-downloading a release the user already has.
-fn rtdup_cached_tarball(version: &str, platform: &str) -> Option<PathBuf> {
-    let releases = dirs::cache_dir()?.join("rtdup").join("releases");
-    rtdup_tarball_in(&releases, version, platform)
+fn suiup_cached_tarball(version: &str, platform: &str) -> Option<PathBuf> {
+    let releases = dirs::cache_dir()?.join("suiup").join("releases");
+    suiup_tarball_in(&releases, version, platform)
 }
 
-/// The path to a matching `rtdup` release tarball under `releases` (checking the mainnet and testnet
+/// The path to a matching `suiup` release tarball under `releases` (checking the mainnet and testnet
 /// naming), or `None` if neither is present.
-fn rtdup_tarball_in(releases: &Path, version: &str, platform: &str) -> Option<PathBuf> {
+fn suiup_tarball_in(releases: &Path, version: &str, platform: &str) -> Option<PathBuf> {
     ["mainnet", "testnet"]
         .into_iter()
         .map(|net| releases.join(format!("rtd-{net}-v{version}-{platform}.tgz")))
@@ -455,24 +461,50 @@ mod tests {
         assert!(cache.path().join(".tmp-9.9.9-1").exists());
     }
 
-    /// `rtdup_tarball_in` matches a cached release under either the mainnet or testnet naming.
     #[test]
-    fn finds_rtdup_cached_tarball() {
+    fn rejects_invalid_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("cache").join("binaries");
+        fs::create_dir_all(&cache_root).unwrap();
+
+        let other_dir = tmp.path().join("other").join("1.80.1");
+        let release_dir = other_dir.join("target").join("release");
+        fs::create_dir_all(&release_dir).unwrap();
+        for binary_name in ["rtd", "rtd.exe"] {
+            fs::write(release_dir.join(binary_name), b"").unwrap();
+        }
+
+        let relative = "../../other/1.80.1";
+        let absolute = other_dir.to_str().unwrap();
+        for version in [relative, absolute] {
+            let result = ensure_binary_in(&cache_root, version);
+            assert!(
+                matches!(result, Err(Error::InvalidToolchainVersion { .. })),
+                "{version}: {result:?}"
+            );
+        }
+
+        assert!(!other_dir.join(LAST_USED_FILE).exists());
+    }
+
+    /// `suiup_tarball_in` matches a cached release under either the mainnet or testnet naming.
+    #[test]
+    fn finds_suiup_cached_tarball() {
         let releases = tempfile::tempdir().unwrap();
-        assert!(rtdup_tarball_in(releases.path(), "1.0.0", "macos-arm64").is_none());
+        assert!(suiup_tarball_in(releases.path(), "1.0.0", "macos-arm64").is_none());
 
         fs::write(
             releases.path().join("rtd-testnet-v1.0.0-macos-arm64.tgz"),
             b"",
         )
         .unwrap();
-        let found = rtdup_tarball_in(releases.path(), "1.0.0", "macos-arm64").unwrap();
+        let found = suiup_tarball_in(releases.path(), "1.0.0", "macos-arm64").unwrap();
         assert_eq!(
             found.file_name().unwrap(),
             "rtd-testnet-v1.0.0-macos-arm64.tgz"
         );
 
         // A different version does not match.
-        assert!(rtdup_tarball_in(releases.path(), "2.0.0", "macos-arm64").is_none());
+        assert!(suiup_tarball_in(releases.path(), "2.0.0", "macos-arm64").is_none());
     }
 }

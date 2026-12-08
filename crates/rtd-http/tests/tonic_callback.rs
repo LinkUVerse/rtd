@@ -1,4 +1,4 @@
-// Copyright (c) LinkU Labs, Inc.
+// Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Integration tests showing how to wrap tonic-style gRPC services with

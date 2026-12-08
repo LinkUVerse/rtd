@@ -10,7 +10,6 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-rtd-config.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 async-trait.workspace = true

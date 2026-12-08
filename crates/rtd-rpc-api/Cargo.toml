@@ -27,7 +27,6 @@ rtd-rpc.workspace = true
 rtd-crypto.workspace = true
 prometheus.workspace = true
 http.workspace = true
-h2.workspace = true
 tower.workspace = true
 tracing.workspace = true
 async-stream.workspace = true
@@ -36,7 +35,6 @@ futures.workspace = true
 rtd-name-service.workspace = true
 fastcrypto.workspace = true
 rtd-inverted-index.workspace = true
-rtd-rpc-cursor.workspace = true
 rtd-types.workspace = true
 rtd-macros.workspace = true
 linku-common.workspace = true
@@ -44,6 +42,7 @@ linku-network.workspace = true
 rtd-http.workspace = true
 rtd-protocol-config.workspace = true
 rtd-package-resolver.workspace = true
+moka.workspace = true
 move-binary-format.workspace = true
 move-core-types.workspace = true
 rtd-transaction-builder.workspace = true
@@ -63,8 +62,16 @@ tonic-web.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+h2.workspace = true
 # `test-util` enables `#[tokio::test(start_paused = true)]` for the
 # virtual-time deadline tests in `grpc::deadline`.
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
+prost-build.workspace = true
+protox.workspace = true
+walkdir.workspace = true
+# A real rpc-store backs the `StateReader` bound tests.
+rtd-consistent-store.workspace = true
+rtd-rpc-store.workspace = true
+tempfile.workspace = true
 

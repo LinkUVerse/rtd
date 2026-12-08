@@ -7,13 +7,14 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
+use serde::Deserialize;
+use serde::Serialize;
 use rtd_indexer_alt_framework::config::ConcurrencyConfig;
+use rtd_indexer_alt_framework::config::warn_ignored_config_key;
 use rtd_indexer_alt_framework::ingestion::{IngestConcurrencyConfig, IngestionConfig};
 use rtd_indexer_alt_framework::pipeline;
 use rtd_indexer_alt_framework::pipeline::CommitterConfig;
 use rtd_indexer_alt_framework::pipeline::sequential::SequentialConfig;
-use serde::Deserialize;
-use serde::Serialize;
 use tracing::warn;
 
 use crate::pipeline::Pipeline;
@@ -91,22 +92,35 @@ pub enum OutputStoreConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommitterLayer {
     pub write_concurrency: Option<usize>,
-    pub collect_interval_ms: Option<u64>,
     pub watermark_interval_ms: Option<u64>,
+
+    /// Minimum number of pending rows the collector waits for before cutting a batch. `0` cuts a
+    /// batch as soon as the committer has room for it.
+    pub min_batch_rows: Option<usize>,
+
+    /// Longest time, in milliseconds, the oldest pending row waits for `min_batch_rows` to
+    /// accumulate before a batch is cut anyway.
+    pub max_batch_delay_ms: Option<u64>,
+
+    /// Deprecated and ignored: batches are cut as soon as the committer has room; see
+    /// `min_batch_rows` and `max_batch_delay_ms`.
+    pub collect_interval_ms: Option<u64>,
 }
 
 impl CommitterLayer {
     pub fn finish(self, base: CommitterConfig) -> CommitterConfig {
+        if self.collect_interval_ms.is_some() {
+            warn_ignored_config_key("collect_interval_ms");
+        }
+
         CommitterConfig {
             write_concurrency: self.write_concurrency.unwrap_or(base.write_concurrency),
-            min_batch_rows: base.min_batch_rows,
-            max_batch_delay_ms: self
-                .collect_interval_ms
-                .unwrap_or(base.max_batch_delay_ms),
             watermark_interval_ms: self
                 .watermark_interval_ms
                 .unwrap_or(base.watermark_interval_ms),
             watermark_interval_jitter_ms: 0,
+            min_batch_rows: self.min_batch_rows.unwrap_or(base.min_batch_rows),
+            max_batch_delay_ms: self.max_batch_delay_ms.unwrap_or(base.max_batch_delay_ms),
         }
     }
 }
@@ -116,6 +130,9 @@ pub struct SequentialLayer {
     pub committer: Option<CommitterLayer>,
     pub ingestion: Option<PipelineIngestionLayer>,
     pub fanout: Option<ConcurrencyConfig>,
+    /// Deprecated and ignored: batch size is controlled by the committer's `min_batch_rows` and
+    /// `max_batch_delay_ms`.
+    pub min_eager_rows: Option<usize>,
     pub max_pending_rows: Option<usize>,
     pub max_batch_checkpoints: Option<usize>,
     pub processor_channel_size: Option<usize>,
@@ -175,6 +192,10 @@ impl IngestionLayer {
 
 impl SequentialLayer {
     pub fn finish(self, base: SequentialConfig) -> SequentialConfig {
+        if self.min_eager_rows.is_some() {
+            warn_ignored_config_key("min_eager_rows");
+        }
+
         SequentialConfig {
             committer: if let Some(c) = self.committer {
                 c.finish(base.committer)
@@ -264,20 +285,6 @@ impl IndexerConfig {
     /// - Duplicate pipeline types (each pipeline can only be configured once)
     /// - Individual pipeline config validity (e.g., batch_size required in live mode)
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.pipeline_configs.iter().any(|config| {
-                config.report_sf_max_table_checkpoint
-                    || config.sf_table_id.is_some()
-                    || config.sf_checkpoint_col_id.is_some()
-            }) && self.sf_account_identifier.is_none()
-                && self.sf_warehouse.is_none()
-                && self.sf_database.is_none()
-                && self.sf_schema.is_none()
-                && self.sf_username.is_none()
-                && self.sf_role.is_none()
-                && self.sf_private_key_file.is_none(),
-            "Snowflake configuration is unsupported in RTD; use self-hosted progress metrics"
-        );
         // Check for duplicate pipeline types
         let mut seen = std::collections::HashSet::new();
         for config in &self.pipeline_configs {
@@ -393,22 +400,5 @@ impl PipelineConfig {
         self.output_prefix
             .as_deref()
             .unwrap_or_else(|| self.pipeline.default_path())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::IndexerConfig;
-
-    #[test]
-    fn analytics_rejects_snowflake_configuration() {
-        let mut config: IndexerConfig = serde_json::from_value(serde_json::json!({
-            "output_store": {"type": "file", "path": "/tmp/rtd-analytics-test"},
-            "pipelines": []
-        }))
-        .unwrap();
-        assert!(config.validate().is_ok());
-        config.sf_account_identifier = Some("cloud-account".into());
-        assert!(config.validate().is_err());
     }
 }

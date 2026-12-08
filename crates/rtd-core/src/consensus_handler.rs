@@ -26,7 +26,7 @@ use linku_metrics::{
 use parking_lot::RwLockWriteGuard;
 use serde::{Deserialize, Serialize};
 use rtd_config::node::CongestionLogConfig;
-use rtd_macros::{fail_point, fail_point_arg, fail_point_if};
+use rtd_macros::{fail_point, fail_point_arg, fail_point_async, fail_point_if};
 use rtd_protocol_config::{
     Chain, PerObjectCongestionControlMode, ProtocolConfig, assert_reachable_gated,
 };
@@ -176,36 +176,6 @@ impl ConsensusHandlerInitializer {
     }
 
     pub(crate) fn new_consensus_handler(&self) -> ConsensusHandler<CheckpointService> {
-        // Must run after recovery decided the boundary and before any commit is handled: it re-bases
-        // shared-object version assignment on the current objects and drops transaction-key entries
-        // whose transaction never executed, so replay neither collides with consumed versions nor
-        // waits on digests that will never be submitted again.
-        self.epoch_store
-            .prepare_derived_replay_state(self.state.get_transaction_cache_reader().as_ref())
-            .expect("failed to prepare derived replay state");
-
-        // Randomness rounds reserve a chunk that is merged into the *next* checkpoint. When rounds can
-        // be reserved at least as often as checkpoints are produced, every checkpoint carries one of
-        // those chunks, the checkpoint queue is never seen empty, quarantined consensus output is
-        // never released, and everything persisted on release (watermarks, DKG output, randomness
-        // cursor) stops advancing. The settings are consensus parameters, so this only reports the
-        // mismatch instead of overriding it.
-        {
-            let config = self.epoch_store.protocol_config();
-            let checkpoint_interval = config.min_checkpoint_interval_ms_as_option().unwrap_or(0);
-            let round_interval = config.random_beacon_min_round_interval_ms();
-            if config.random_beacon() && round_interval < checkpoint_interval {
-                // Refuse to start instead of running with a configuration that silently freezes the
-                // chain's durable progress: every checkpoint would carry a randomness chunk, the
-                // checkpoint queue would never drain, quarantined output would never be released, and
-                // everything persisted on release (consensus watermarks, DKG output, randomness
-                // cursor) would stop advancing while checkpoints kept flowing.
-                panic!(
-                    "randomness round interval ({}ms) must not be shorter than the checkpoint interval ({}ms): rounds at least as frequent as checkpoints starve quarantine release",
-                    round_interval, checkpoint_interval
-                );
-            }
-        }
         let new_epoch_start_state = self.epoch_store.epoch_start_state();
         let consensus_committee = new_epoch_start_state.get_consensus_committee();
 
@@ -504,6 +474,21 @@ struct QueuedCheckpointRoots {
     rejected_transactions_digest: Digest,
 }
 
+struct CommitCheckpoints {
+    checkpoints: Vec<PendingCheckpoint>,
+    // True when the queue holds no roots after the commit.
+    drained: bool,
+    // True when the commit flushed because the queue had not emptied for undrained_flush_ms.
+    forced_drain: bool,
+}
+
+#[derive(Clone, Copy)]
+struct QueuedCommit {
+    timestamp: CheckpointTimestamp,
+    consensus_commit_ref: CommitRef,
+    rejected_transactions_digest: Digest,
+}
+
 struct Chunk<
     T: crate::authority::shared_object_version_manager::AsTx = VerifiedExecutableTransaction,
 > {
@@ -543,9 +528,10 @@ impl From<Chunk<VerifiedExecutableTransactionWithAliases>> for Chunk {
 }
 
 // Accumulates checkpoint roots from consensus and flushes them into PendingCheckpoints.
-// Roots are buffered in `pending_roots` until a flush is triggered (by max_tx overflow or
-// time interval). A flush always drains all buffered roots into a single PendingCheckpoint,
-// so the queue only ever holds roots for one pending checkpoint at a time.
+// Roots are buffered in `pending_roots` until a flush is triggered by max_tx overflow, the
+// time interval, the final commit of an epoch, or a long undrained run in push_commit. A flush
+// always drains all buffered roots into a single PendingCheckpoint, so the queue only ever
+// holds roots for one pending checkpoint at a time.
 //
 // Owns an ExecutionSchedulerSender so push_chunk can send schedulables and settlement info
 // for execution in one shot.
@@ -555,16 +541,15 @@ pub(crate) struct CheckpointQueue {
     height: u64,
     pending_tx_count: usize,
     current_checkpoint_seq: CheckpointSequenceNumber,
-    /// Height of the checkpoint that was executed before this process started. Checkpoint heights
-    /// are assigned sequentially, so every height at or below this value was already processed and
-    /// its accumulator settlement already executed. Replay regenerates those chunks, and
-    /// re-emitting their settlements re-executes the accumulator against a newer object version,
-    /// which trips the object-version assertion in the execution cache and leaves the settlement
-    /// effects missing for the checkpoint builder.
-    executed_height_floor: u64,
     max_tx: usize,
     min_checkpoint_interval_ms: u64,
+    // The consensus output quarantine persists only up to commits that end with an empty
+    // queue, so push_commit flushes a queue that stays non-empty this long. It is None in
+    // protocol versions without checkpoint_queue_max_undrained_ms.
+    undrained_flush_ms: Option<u64>,
     execution_scheduler_sender: ExecutionSchedulerSender,
+    // Timestamp of the first commit in the current run of commits that ended non-empty.
+    undrained_since: Option<CheckpointTimestamp>,
 }
 
 impl CheckpointQueue {
@@ -574,6 +559,7 @@ impl CheckpointQueue {
         next_checkpoint_seq: CheckpointSequenceNumber,
         max_tx: usize,
         min_checkpoint_interval_ms: u64,
+        undrained_flush_ms: Option<u64>,
         execution_scheduler_sender: ExecutionSchedulerSender,
     ) -> Self {
         Self {
@@ -582,10 +568,11 @@ impl CheckpointQueue {
             height: checkpoint_height,
             pending_tx_count: 0,
             current_checkpoint_seq: next_checkpoint_seq,
-            executed_height_floor: checkpoint_height,
             max_tx,
             min_checkpoint_interval_ms,
+            undrained_flush_ms,
             execution_scheduler_sender,
+            undrained_since: None,
         }
     }
 
@@ -598,17 +585,14 @@ impl CheckpointQueue {
         min_checkpoint_interval_ms: u64,
     ) -> Self {
         let (sender, _receiver) = monitored_mpsc::unbounded_channel("test_checkpoint_queue_sender");
-        Self {
+        Self::new_for_testing_with_sender(
             last_built_timestamp,
-            pending_roots: VecDeque::new(),
-            height: checkpoint_height,
-            pending_tx_count: 0,
-            current_checkpoint_seq: next_checkpoint_seq,
-            executed_height_floor: checkpoint_height,
+            checkpoint_height,
+            next_checkpoint_seq,
             max_tx,
             min_checkpoint_interval_ms,
-            execution_scheduler_sender: ExecutionSchedulerSender::new_for_testing(sender),
-        }
+            sender,
+        )
     }
 
     #[cfg(test)]
@@ -620,31 +604,88 @@ impl CheckpointQueue {
         min_checkpoint_interval_ms: u64,
         sender: monitored_mpsc::UnboundedSender<SchedulerMessage>,
     ) -> Self {
-        Self {
+        Self::new(
             last_built_timestamp,
-            pending_roots: VecDeque::new(),
-            height: checkpoint_height,
-            pending_tx_count: 0,
-            current_checkpoint_seq: next_checkpoint_seq,
-            executed_height_floor: checkpoint_height,
+            checkpoint_height,
+            next_checkpoint_seq,
             max_tx,
             min_checkpoint_interval_ms,
-            execution_scheduler_sender: ExecutionSchedulerSender::new_for_testing(sender),
-        }
-    }
-
-    /// Settlements for heights at or below the startup floor were already executed before this
-    /// process started, so replaying their chunks must not schedule them again.
-    pub(crate) fn should_emit_settlement(&self, height: u64) -> bool {
-        height > self.executed_height_floor
+            Some(1_000.max(min_checkpoint_interval_ms)),
+            ExecutionSchedulerSender::new_for_testing(sender),
+        )
     }
 
     pub(crate) fn last_built_timestamp(&self) -> CheckpointTimestamp {
         self.last_built_timestamp
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pending_roots.is_empty()
+    /// Queues one commit's chunks and returns the checkpoints this completes.
+    /// Randomness chunks are queued after the end-of-commit flush, so that a checkpoint flushed
+    /// at the end of a commit does not wait for that commit's randomness state update. They go
+    /// into a later checkpoint, so when every commit carries randomness the time-based flush
+    /// alone never empties the queue. Once the queue has stayed non-empty for
+    /// undrained_flush_ms of commit time, the commit flushes its regular roots and then its
+    /// randomness roots, as the final commit of an epoch does.
+    /// The result depends only on consensus output: a run always starts after a drained
+    /// commit, and restart replay also starts after a drained commit, so replay rebuilds the
+    /// same run and forces the flush at the same commit.
+    fn push_commit(
+        &mut self,
+        chunks: impl IntoIterator<Item = Chunk>,
+        randomness_chunks: impl IntoIterator<Item = Chunk>,
+        assigned_versions: &HashMap<TransactionKey, AssignedVersions>,
+        commit: QueuedCommit,
+        final_round: bool,
+    ) -> CommitCheckpoints {
+        let mut checkpoints = Vec::new();
+        for chunk in chunks {
+            checkpoints.extend(self.push_chunk(
+                chunk,
+                assigned_versions,
+                commit.timestamp,
+                commit.consensus_commit_ref,
+                commit.rejected_transactions_digest,
+            ));
+        }
+        let forced_drain = self.undrained_run_expired(commit.timestamp);
+        if forced_drain {
+            assert_reachable_gated!("checkpoint queue forced flush", |pc| pc
+                .checkpoint_queue_force_drain_ms()
+                .is_some());
+        }
+        let force = final_round || forced_drain;
+        checkpoints.extend(self.flush(commit.timestamp, force));
+        for chunk in randomness_chunks {
+            checkpoints.extend(self.push_chunk(
+                chunk,
+                assigned_versions,
+                commit.timestamp,
+                commit.consensus_commit_ref,
+                commit.rejected_transactions_digest,
+            ));
+        }
+        if force {
+            checkpoints.extend(self.flush(commit.timestamp, true));
+        }
+
+        let drained = self.pending_roots.is_empty();
+        if drained {
+            self.undrained_since = None;
+        } else {
+            self.undrained_since.get_or_insert(commit.timestamp);
+        }
+        CommitCheckpoints {
+            checkpoints,
+            drained,
+            forced_drain,
+        }
+    }
+
+    fn undrained_run_expired(&self, commit_timestamp: CheckpointTimestamp) -> bool {
+        match (self.undrained_flush_ms, self.undrained_since) {
+            (Some(limit_ms), Some(since)) => commit_timestamp.saturating_sub(since) >= limit_ms,
+            _ => false,
+        }
     }
 
     fn next_height(&mut self) -> u64 {
@@ -805,11 +846,6 @@ pub struct ConsensusHandler<C> {
     transaction_deny_config_manager: Arc<TransactionDenyConfigManager>,
 
     checkpoint_queue: Mutex<CheckpointQueue>,
-
-    // Diagnostics: how often a commit carries a randomness chunk. A commit with a randomness
-    // chunk always leaves the checkpoint queue non-empty, so its output cannot be released until
-    // a later commit without randomness drains it. If this ratio is ~100%, the quarantine can
-    // never release output and every restart replays the whole epoch.
 }
 
 const PROCESSED_CACHE_CAP: usize = 1024 * 1024;
@@ -861,21 +897,14 @@ impl<C> ConsensusHandler<C> {
     ) -> Self {
         assert_supported_protocol_config(epoch_store.protocol_config());
 
-        // Recover last_consensus_stats so it is consistent across validators. This reads the
-        // recovery manifest, which is the only record a restart trusts.
+        // Recover last_consensus_stats so it is consistent across validators.
         let mut last_consensus_stats = epoch_store
             .get_last_consensus_stats()
             .expect("Should be able to read last consensus index");
         // stats is empty at the beginning of epoch.
         if !last_consensus_stats.stats.is_initialized() {
             last_consensus_stats.stats = ConsensusStats::new(committee.size());
-            // Only fall back to the previous epoch's last checkpoint when nothing else has claimed
-            // the sequence. Overwriting it unconditionally would clobber the sequence recovered from
-            // the recovery manifest, and the handler would then re-issue numbers far below the
-            // builder's watermark, which the builder filters away entirely.
-            if last_consensus_stats.checkpoint_seq == 0 {
-                last_consensus_stats.checkpoint_seq = epoch_store.previous_epoch_last_checkpoint();
-            }
+            last_consensus_stats.checkpoint_seq = epoch_store.previous_epoch_last_checkpoint();
         }
         let max_tx = epoch_store
             .protocol_config()
@@ -889,6 +918,9 @@ impl<C> ConsensusHandler<C> {
         let commit_rate_estimate_window_size = epoch_store
             .protocol_config()
             .get_consensus_commit_rate_estimation_window_size();
+        let undrained_flush_ms = epoch_store
+            .protocol_config()
+            .checkpoint_queue_force_drain_ms();
         let last_built_timestamp = last_consensus_stats.last_checkpoint_flush_timestamp;
         let checkpoint_height = last_consensus_stats.height;
         let next_checkpoint_seq = last_consensus_stats.checkpoint_seq + 1;
@@ -917,6 +949,7 @@ impl<C> ConsensusHandler<C> {
                 next_checkpoint_seq,
                 max_tx,
                 min_checkpoint_interval_ms,
+                undrained_flush_ms,
                 execution_scheduler_sender,
             )),
         }
@@ -952,6 +985,9 @@ impl<C> ConsensusHandler<C> {
             .protocol_config()
             .min_checkpoint_interval_ms_as_option()
             .unwrap_or_default();
+        let undrained_flush_ms = epoch_store
+            .protocol_config()
+            .checkpoint_queue_force_drain_ms();
         let last_built_timestamp = last_consensus_stats.last_checkpoint_flush_timestamp;
         let checkpoint_height = last_consensus_stats.height;
         Self {
@@ -979,6 +1015,7 @@ impl<C> ConsensusHandler<C> {
                 0,
                 max_tx,
                 min_checkpoint_interval_ms,
+                undrained_flush_ms,
                 execution_scheduler_sender,
             )),
         }
@@ -1008,9 +1045,11 @@ struct StaggeringCommitCounts {
     excess_copies: u64,
     /// The number of distinct user transactions. This is the signal's denominator.
     unique_user_txns: u64,
-    /// Duplicates the transaction paid for. The signal ignores them.
+    /// Duplicates the transaction paid for. The signal's ratio ignores them. They
+    /// count towards its volume floor.
     paid_duplicate_copies: u64,
-    /// Duplicates of transactions that restrict their proposers. The signal ignores them.
+    /// Duplicates of transactions that restrict their proposers. The signal's ratio
+    /// ignores them. They count towards its volume floor.
     restricted_duplicate_copies: u64,
 }
 
@@ -1023,6 +1062,12 @@ impl StaggeringCommitCounts {
             ("paid_duplicate", self.paid_duplicate_copies),
             ("restricted_duplicate", self.restricted_duplicate_copies),
         ]
+    }
+
+    /// Returns the number of user transactions in the commit, unique transactions and
+    /// all duplicates.
+    fn consensus_user_txns(&self) -> u64 {
+        self.by_kind().iter().map(|(_, copies)| copies).sum()
     }
 }
 
@@ -1161,10 +1206,13 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         consensus_commit: impl ConsensusCommitAPI,
         transactions: ParsedConsensusTransactions,
     ) -> Result<(), RuntimeShutdown> {
+        fail_point_async!("before-handle-consensus-commit");
+
         // This may block until one of two conditions happens:
         // - Number of uncommitted transactions in the writeback cache goes below the
         //   backpressure threshold.
-        // - The highest executed checkpoint catches up to the highest certified checkpoint.
+        // - The highest executed checkpoint catches up to both the highest certified checkpoint
+        //   and the highest verified checkpoint summary.
         self.backpressure_subscriber.await_no_backpressure().await;
 
         let epoch = self.epoch_store.epoch();
@@ -1367,22 +1415,6 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             .notify_checkpoint()
             .expect("failed to notify checkpoint service");
 
-        {
-            // One-line probe: randomness rounds can only complete if a commit actually carries one
-            // and a manager exists to advance it. Both are invisible from the outside, so report the
-            // pair periodically instead of guessing from the frozen backlog.
-            static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            use std::sync::atomic::Ordering;
-            if PROBE.fetch_add(1, Ordering::Relaxed) % 200 == 0 {
-                info!(
-                    commit_index = commit_info.consensus_commit_ref.index,
-                    has_randomness_round = state.randomness_round.is_some(),
-                    ?state.randomness_round,
-                    has_randomness_manager = randomness_manager.is_some(),
-                    "Randomness round probe"
-                );
-            }
-        }
         if let Some(randomness_round) = state.randomness_round {
             randomness_manager
                 .as_ref()
@@ -1749,9 +1781,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                     .map(|chunk| {
                         let height = queue.next_height();
                         let schedulables: Vec<_> = chunk.to_vec();
-                        let settlement = if accumulators_enabled
-                            && queue.should_emit_settlement(height)
-                        {
+                        let settlement = if accumulators_enabled {
                             Some(Schedulable::AccumulatorSettlement(epoch, height))
                         } else {
                             None
@@ -1831,58 +1861,37 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 ),
         );
 
-        self.epoch_store
-            .record_handled_commit(commit_info.consensus_commit_ref.index as u64);
-
         let commit_height = chunked_randomness_schedulables
             .last()
             .or(chunked_schedulables.last())
             .map(|c| c.height)
             .expect("at least one checkpoint root must be created per commit");
 
-        let mut pending_checkpoints = Vec::new();
-        for chunk in chunked_schedulables {
-            pending_checkpoints.extend(checkpoint_queue.push_chunk(
-                chunk.into(),
-                &assigned_versions,
-                commit_info.timestamp,
-                commit_info.consensus_commit_ref,
-                commit_info.rejected_transactions_digest,
-            ));
-        }
-
-        // We don't want to block checkpoint formation for non-randomness schedulables
-        // on randomness state update. Therefore, we include randomness chunks in the
-        // subsequent checkpoint. First we flush the queue, then enqueue randomness
-        // for merging into the subsequent commit.
-        pending_checkpoints.extend(checkpoint_queue.flush(commit_info.timestamp, final_round));
-
-        if should_write_random_checkpoint {
-            for chunk in chunked_randomness_schedulables {
-                pending_checkpoints.extend(checkpoint_queue.push_chunk(
-                    chunk.into(),
-                    &assigned_versions,
-                    commit_info.timestamp,
-                    commit_info.consensus_commit_ref,
-                    commit_info.rejected_transactions_digest,
-                ));
-            }
-            if final_round {
-                pending_checkpoints.extend(checkpoint_queue.flush(commit_info.timestamp, true));
-            }
+        let CommitCheckpoints {
+            checkpoints: mut pending_checkpoints,
+            drained: queue_drained,
+            forced_drain,
+        } = checkpoint_queue.push_commit(
+            chunked_schedulables.into_iter().map(Into::into),
+            chunked_randomness_schedulables.into_iter().map(Into::into),
+            &assigned_versions,
+            QueuedCommit {
+                timestamp: commit_info.timestamp,
+                consensus_commit_ref: commit_info.consensus_commit_ref,
+                rejected_transactions_digest: commit_info.rejected_transactions_digest,
+            },
+            final_round,
+        );
+        drop(checkpoint_queue);
+        if forced_drain {
+            self.metrics
+                .consensus_handler_checkpoint_queue_forced_flushes
+                .inc();
         }
 
         if final_round && let Some(last) = pending_checkpoints.last_mut() {
             last.details.last_of_epoch = true;
         }
-
-        // A commit may only be released once every root it produced has been turned into a
-        // pending checkpoint. Randomness chunks enqueued above belong to the *next* checkpoint,
-        // so the queue is legitimately non-empty here and this output stays in quarantine. That
-        // is conservative by design: releasing early makes a restart rebuild the same checkpoint
-        // with a different digest.
-        let queue_drained = checkpoint_queue.is_empty();
-        drop(checkpoint_queue);
 
         for pending_checkpoint in pending_checkpoints {
             debug!(
@@ -1895,6 +1904,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         }
 
         state.output.set_checkpoint_queue_drained(queue_drained);
+        state.output.set_commit_timestamp(commit_info.timestamp);
 
         commit_height
     }
@@ -1979,11 +1989,15 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let outcome = staggered.record_commit(
             state.staggering_counts.excess_copies,
             state.staggering_counts.unique_user_txns,
+            state.staggering_counts.consensus_user_txns(),
         );
         let transition = outcome.transition;
         self.metrics
             .staggered_submission_duplication_ratio
             .set(outcome.duplication_ratio);
+        self.metrics
+            .staggered_submission_window_consensus_user_transactions
+            .set(outcome.window_consensus_user_txns as i64);
         // The gauges are set on every commit so they reset when a new epoch starts.
         self.metrics
             .staggered_submission_signal_band
@@ -2966,21 +2980,20 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                         | ConsensusTransactionKind::UpdateTransactionDenyConfig(_) => {
                             // Deterministic drop: the reconfig state is derived from prior
                             // commits, so all validators ignore this transaction. Record a
-                            // terminal status for every transaction so status waiters are
+                            // terminal status for user transactions so status waiters are
                             // not leaked — no consensus-processed signal will ever come for
                             // them, and epoch termination (the only other backstop) can
                             // itself stall when reconfiguration is stuck.
-                            status_updates.push((position, ConsensusTxStatus::Dropped));
                             if parsed.transaction.is_user_transaction() {
+                                status_updates.push((position, ConsensusTxStatus::Dropped));
                                 num_dropped_user_transactions[author] += 1;
                                 self.metrics
                                     .consensus_handler_dropped_transactions
                                     .with_label_values(&["end_of_epoch"])
                                     .inc();
                             }
-                            warn!(
-                                ?initial_reconfig_state,
-                                "Dropping consensus transaction at end of epoch: {:?}",
+                            debug!(
+                                "Ignoring consensus transaction {:?} because of end of epoch",
                                 parsed.transaction.key()
                             );
                             continue;
@@ -5565,6 +5578,223 @@ mod tests {
             let pending = queue.flush(1000 + min_interval, false);
             assert!(pending.is_some());
             assert!(queue.pending_roots.is_empty());
+        }
+
+        // Builds a chunk of distinct keys without signing certificates, which push_chunk does not
+        // need.
+        fn make_key_chunk(tx_count: usize, height: u64) -> Chunk {
+            Chunk {
+                schedulables: (0..tx_count as u32)
+                    .map(|i| Schedulable::ConsensusCommitPrologue(0, height, i))
+                    .collect(),
+                settlement: None,
+                height,
+            }
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct CommitResult {
+            // Each entry lists the root heights of one emitted checkpoint.
+            checkpoints: Vec<Vec<u64>>,
+            regular_heights: Vec<u64>,
+            randomness_heights: Vec<u64>,
+            drained: bool,
+            forced_drain: bool,
+        }
+
+        // Runs one commit through push_commit, with one regular chunk per entry of `regular`
+        // and one randomness chunk per entry of `randomness`.
+        fn run_commit_with(
+            queue: &mut CheckpointQueue,
+            commit: u32,
+            ts: u64,
+            regular: &[usize],
+            randomness: &[usize],
+            final_round: bool,
+        ) -> CommitResult {
+            let mut chunks = |sizes: &[usize]| -> Vec<Chunk> {
+                sizes
+                    .iter()
+                    .map(|&n| make_key_chunk(n, queue.next_height()))
+                    .collect()
+            };
+            let regular = chunks(regular);
+            let randomness = chunks(randomness);
+            let regular_heights = regular.iter().map(|c| c.height).collect();
+            let randomness_heights = randomness.iter().map(|c| c.height).collect();
+            let result = queue.push_commit(
+                regular,
+                randomness,
+                &default_versions(),
+                QueuedCommit {
+                    timestamp: ts,
+                    consensus_commit_ref: make_commit_ref(commit),
+                    rejected_transactions_digest: Digest::default(),
+                },
+                final_round,
+            );
+            CommitResult {
+                checkpoints: result
+                    .checkpoints
+                    .iter()
+                    .map(|c| c.roots.iter().map(|r| r.height).collect())
+                    .collect(),
+                regular_heights,
+                randomness_heights,
+                drained: result.drained,
+                forced_drain: result.forced_drain,
+            }
+        }
+
+        fn run_commit(
+            queue: &mut CheckpointQueue,
+            commit: u32,
+            ts: u64,
+            regular: &[usize],
+            randomness: &[usize],
+        ) -> CommitResult {
+            run_commit_with(queue, commit, ts, regular, randomness, false)
+        }
+
+        // Returns the run length at each commit end.
+        fn undrained_runs(
+            with_limit: bool,
+            commit_spacing_ms: u64,
+            max_tx: usize,
+            regular: &[usize],
+            randomness: &[usize],
+        ) -> Vec<u32> {
+            let mut queue = CheckpointQueue::new_for_testing(0, 0, 0, max_tx, 200);
+            if !with_limit {
+                queue.undrained_flush_ms = None;
+            }
+            let mut run = 0;
+            let mut runs = Vec::new();
+            for commit in 1..=60u32 {
+                let ts = 1000 + u64::from(commit) * commit_spacing_ms;
+                if run_commit(&mut queue, commit, ts, regular, randomness).drained {
+                    run = 0;
+                } else {
+                    run += 1;
+                }
+                runs.push(run);
+            }
+            runs
+        }
+
+        #[test]
+        fn test_queue_drains_under_sustained_load() {
+            // Every commit overflows max_tx and restarts the interval timer, so only the forced
+            // flush drains the queue: within 1000 ms, or 10 commits, of commit time.
+            let runs = undrained_runs(true, 100, 10, &[10, 5], &[]);
+            assert_eq!(runs.iter().max(), Some(&10));
+            let runs = undrained_runs(false, 100, 10, &[10, 5], &[]);
+            assert_eq!(runs.last(), Some(&60));
+        }
+
+        #[test]
+        fn test_queue_drains_when_every_commit_has_randomness() {
+            // Commits at 0, 500 and 1000 ms into a run: the third reaches the limit.
+            let runs = undrained_runs(true, 500, 1000, &[3], &[1]);
+            assert_eq!(runs.iter().max(), Some(&2));
+            // Runs at 300 ms spacing reach 1000 ms at the fifth commit.
+            let runs = undrained_runs(true, 300, 1000, &[3], &[1]);
+            assert_eq!(runs.iter().max(), Some(&4));
+            let runs = undrained_runs(false, 500, 1000, &[3], &[1]);
+            assert_eq!(runs.last(), Some(&60));
+        }
+
+        // A forced flush must not put the commit's regular roots in the same checkpoint as its
+        // randomness roots, or those transactions wait for the randomness state update.
+        #[test]
+        fn test_forced_flush_keeps_randomness_separate() {
+            let mut queue = CheckpointQueue::new_for_testing(0, 0, 0, 10, 200);
+            let mut forced = 0;
+            for commit in 1..=60u32 {
+                let ts = 1000 + u64::from(commit) * 100;
+                let result = run_commit(&mut queue, commit, ts, &[10, 5], &[1]);
+                if !result.forced_drain {
+                    continue;
+                }
+                forced += 1;
+                assert!(result.drained);
+                for checkpoint in &result.checkpoints {
+                    let has_randomness = checkpoint
+                        .iter()
+                        .any(|h| result.randomness_heights.contains(h));
+                    let has_regular = checkpoint
+                        .iter()
+                        .any(|h| result.regular_heights.contains(h));
+                    assert!(
+                        !(has_randomness && has_regular),
+                        "commit {commit}: {checkpoint:?}"
+                    );
+                }
+            }
+            assert!(forced >= 5);
+        }
+
+        #[test]
+        fn test_final_round_flushes_randomness_separately() {
+            let mut queue = CheckpointQueue::new_for_testing(1000, 0, 0, 1000, 200);
+            let result = run_commit_with(&mut queue, 1, 1000, &[2], &[1], true);
+            assert_eq!(result.checkpoints, vec![vec![1], vec![2]]);
+            assert!(result.drained && !result.forced_drain);
+        }
+
+        // The limit is raised to min_checkpoint_interval_ms when that is larger.
+        #[test]
+        fn test_forced_flush_waits_for_longer_interval() {
+            let mut queue = CheckpointQueue::new_for_testing(0, 0, 0, 1000, 1500);
+            assert_eq!(queue.undrained_flush_ms, Some(1500));
+            let runs: Vec<bool> = (1..=6u32)
+                .map(|commit| {
+                    let ts = 1000 + u64::from(commit) * 500;
+                    run_commit(&mut queue, commit, ts, &[], &[1]).forced_drain
+                })
+                .collect();
+            // The run starts at 1500, and 3000 is the first commit 1500 ms into it.
+            assert_eq!(runs, vec![false, false, false, true, false, false]);
+        }
+
+        // A restarted validator rebuilds its queue at the last drained commit, from the
+        // persisted last_built_timestamp, height and checkpoint sequence. It must then form
+        // the same checkpoints as a validator that did not restart.
+        #[test]
+        fn test_queue_rebuilt_at_drained_commit_matches() {
+            let spacing = 500;
+            let mut original = CheckpointQueue::new_for_testing(0, 0, 0, 1000, 200);
+            let mut commit = 0;
+            let mut drained_count = 0;
+            // Stop right after a drained commit, where restart replay rebuilds the queue.
+            while drained_count < 3 {
+                commit += 1;
+                assert!(commit <= 20, "queue stopped draining");
+                let ts = 1000 + u64::from(commit) * spacing;
+                if run_commit(&mut original, commit, ts, &[3], &[1]).drained {
+                    drained_count += 1;
+                }
+            }
+            let mut rebuilt = CheckpointQueue::new_for_testing(
+                original.last_built_timestamp,
+                original.height,
+                original.current_checkpoint_seq,
+                1000,
+                200,
+            );
+            // At this spacing every drain comes from a forced flush.
+            let mut drains = 0;
+            for _ in 0..30 {
+                commit += 1;
+                let ts = 1000 + u64::from(commit) * spacing;
+                let expected = run_commit(&mut original, commit, ts, &[3], &[1]);
+                let actual = run_commit(&mut rebuilt, commit, ts, &[3], &[1]);
+                assert_eq!(expected, actual, "commit {commit}");
+                if expected.drained {
+                    drains += 1;
+                }
+            }
+            assert!(drains >= 5);
         }
 
         #[test]

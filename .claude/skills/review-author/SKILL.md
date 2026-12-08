@@ -139,7 +139,9 @@ changes to the protocol. In this repository a change is always Tier 3 if it does
 - changes `crates/rtd-types/tests/snapshots/format__rtd.yaml.snap` or any BCS-serialized type;
 - changes the result of executing any transaction, or the contents of checkpoints or effects;
 - changes the schema or key encoding of a persisted table;
-- adds or changes a gRPC, JSON-RPC, GraphQL, CLI, or Rust SDK interface;
+- adds or changes a gRPC, JSON-RPC, GraphQL, or Rust SDK interface, or a command or flag of a
+  user-facing CLI such as `rtd`. Flags of internal tools, such as the `stress` benchmark and test
+  binaries, do not make a change Tier 3;
 - changes a system package in `crates/rtd-framework/packages/`.
 
 When the choice between two tiers is unclear, pick the higher tier.
@@ -169,6 +171,11 @@ revert the non-test part of the change, run the test, observe the failure, and r
 If such a test is infeasible or unnecessary, write a short explanation of why. A race that only a
 deterministic simulation test reaches, or an optimization with no observable behavior change, are
 examples of acceptable explanations.
+
+For a test-only, CI, or harness change, distinguish product behavior from test discovery or helper
+behavior. If no standalone regression test is needed, name the harness behavior that changes, the
+relevant CI, layout, or targeted validation, and why an additional test is unnecessary. "No behavior
+changes" alone is not an explanation when a helper changes.
 
 Add a few bullets to the `## Test plan` section of the PR description. They name the regression
 test and the bug it reproduces, and say that the test failed with the fix reverted. If there is

@@ -26,7 +26,6 @@ use crate::handlers::cp_digests::CpDigests;
 use crate::handlers::cp_sequence_numbers::CpSequenceNumbers;
 use crate::handlers::ev_emit_mod::EvEmitMod;
 use crate::handlers::ev_struct_inst::EvStructInst;
-use crate::handlers::hist_displays::HistDisplays;
 use crate::handlers::kv_checkpoints::KvCheckpoints;
 use crate::handlers::kv_epoch_ends::KvEpochEnds;
 use crate::handlers::kv_epoch_starts::KvEpochStarts;
@@ -52,11 +51,7 @@ pub mod benchmark;
 pub(crate) mod bootstrap;
 pub mod config;
 pub(crate) mod handlers;
-pub mod writer_fence;
-pub mod postgres_identity;
 
-/// Explicit fixture/benchmark initialization, including SQL migrations. Service
-/// entry points must use `setup_indexer_existing_schema` instead.
 pub async fn setup_indexer(
     database_url: Url,
     db_args: DbArgs,
@@ -65,54 +60,6 @@ pub async fn setup_indexer(
     indexer_config: IndexerConfig,
     bootstrap_genesis: Option<BootstrapGenesis>,
     registry: &Registry,
-) -> anyhow::Result<Indexer<Db>> {
-    setup_indexer_with_schema_policy(
-        database_url,
-        db_args,
-        indexer_args,
-        client_args,
-        indexer_config,
-        bootstrap_genesis,
-        registry,
-        true,
-    )
-    .await
-}
-
-/// Service startup validates existing SQL state. Schema installation is an
-/// explicit administrator operation; test/benchmark setup keeps its own helper.
-pub async fn setup_indexer_existing_schema(
-    database_url: Url,
-    db_args: DbArgs,
-    indexer_args: IndexerArgs,
-    client_args: ClientArgs,
-    indexer_config: IndexerConfig,
-    bootstrap_genesis: Option<BootstrapGenesis>,
-    registry: &Registry,
-) -> anyhow::Result<Indexer<Db>> {
-    setup_indexer_with_schema_policy(
-        database_url,
-        db_args,
-        indexer_args,
-        client_args,
-        indexer_config,
-        bootstrap_genesis,
-        registry,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn setup_indexer_with_schema_policy(
-    database_url: Url,
-    db_args: DbArgs,
-    indexer_args: IndexerArgs,
-    client_args: ClientArgs,
-    indexer_config: IndexerConfig,
-    bootstrap_genesis: Option<BootstrapGenesis>,
-    registry: &Registry,
-    install_schema: bool,
 ) -> anyhow::Result<Indexer<Db>> {
     let IndexerConfig {
         ingestion,
@@ -123,7 +70,6 @@ async fn setup_indexer_with_schema_policy(
 
     let PipelineLayer {
         sum_displays,
-        hist_displays,
         cp_blooms,
         cp_bloom_blocks,
         cp_digests,
@@ -154,46 +100,15 @@ async fn setup_indexer_with_schema_policy(
     let retry_interval = ingestion.retry_interval();
 
     // Prepare the store for the indexer
-    let use_writer_fence = db_args.writer_epoch.is_some();
-    if hist_displays.is_some() {
-        anyhow::ensure!(
-            use_writer_fence,
-            "Display history requires an exclusive fenced writer"
-        );
-        anyhow::ensure!(
-            client_args.ingestion.remote_store_s3.is_some()
-                || client_args.ingestion.remote_store_url.is_some()
-                || client_args.ingestion.local_ingestion_path.is_some(),
-            "Display history requires a checkpoint source"
-        );
-        anyhow::ensure!(
-            hist_displays
-                .as_ref()
-                .and_then(|h| h.binding.as_ref())
-                .is_some(),
-            "Display history requires an explicit source binding"
-        );
-    }
     let store = Db::for_write(database_url, db_args)
         .await
         .context("Failed to connect to database")?;
 
-    if install_schema {
-        store
-            .run_migrations(Some(&MIGRATIONS))
-            .await
-            .context("Failed to run explicit setup migrations")?;
-        if use_writer_fence {
-            writer_fence::install(&store)
-                .await
-                .context("Failed to guard Alt writer tables")?;
-        }
-    } else {
-        store.require_current_migrations(Some(&MIGRATIONS)).await?;
-        if use_writer_fence {
-            writer_fence::verify(&store).await?;
-        }
-    }
+    // we want to merge &MIGRATIONS with the migrations from the store
+    store
+        .run_migrations(Some(&MIGRATIONS))
+        .await
+        .context("Failed to run pending migrations")?;
 
     registry.register(Box::new(DbConnectionStatsCollector::new(
         Some("indexer_db"),
@@ -264,15 +179,6 @@ async fn setup_indexer_with_schema_policy(
 
     // Summary tables (without write-ahead log)
     add_sequential!(SumDisplays, sum_displays);
-
-    if let Some(layer) = hist_displays {
-        let handler = HistDisplays::new(
-            layer.binding.expect("Checked binding"),
-            &genesis.genesis_digest,
-        )?;
-        handler.validate_resume(indexer.store()).await?;
-        add_sequential!(handler, Some(layer.sequential));
-    }
 
     add_concurrent!(CpBlooms, cp_blooms);
     add_concurrent!(CpBloomBlocks, cp_bloom_blocks);

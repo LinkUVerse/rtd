@@ -39,7 +39,7 @@ public fun simple_fx_ptb(
 }
 
 public fun simple_fx(oracle: &SimpleOracle, mist_amount: u64, ctx: &mut TxContext) {
-    let single_data = simple_oracle::get_latest_data<DecimalValue>(oracle, string::utf8(b"RTDUSD"));
+    let single_data = simple_oracle::get_latest_data<DecimalValue>(oracle, string::utf8(b"SUIUSD"));
     let single_data = option::destroy_some(single_data);
     let value = data::value(&single_data);
     let decimals = decimal_value::decimal(value);
@@ -61,7 +61,7 @@ public fun trusted_fx(
     mist_amount: u64,
     ctx: &mut TxContext,
 ) {
-    let mut meta_oracle = meta_oracle::new<DecimalValue>(3, 60000, string::utf8(b"RTDUSD"));
+    let mut meta_oracle = meta_oracle::new<DecimalValue>(3, 60000, string::utf8(b"SUIUSD"));
     meta_oracle::add_simple_oracle(&mut meta_oracle, oracle1);
     meta_oracle::add_simple_oracle(&mut meta_oracle, oracle2);
     meta_oracle::add_simple_oracle(&mut meta_oracle, oracle3);

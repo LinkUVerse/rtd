@@ -74,19 +74,9 @@ yarn-error.log*
 .env
 checkpoints_dir/*
 light_client.yaml
-docs/content/references/rtd-api/rtd-graphql/*
-docs/content/references/framework/**
 docs/subtrees
 lcov.info
 
 .sparse
-docs/content/documentation.json
-.cache-external-docs/
 
 # Generated external docs (rebuilt at build time by fetch/transform scripts)
-docs/content/rtd-stack/seal/*.mdx
-!docs/content/rtd-stack/seal/rtd-stack-seal.mdx
-docs/content/rtd-stack/messaging/*.mdx
-!docs/content/rtd-stack/messaging/index.mdx
-!docs/content/rtd-stack/messaging/chat-app.mdx
-docs/site/static/rtd-stack/

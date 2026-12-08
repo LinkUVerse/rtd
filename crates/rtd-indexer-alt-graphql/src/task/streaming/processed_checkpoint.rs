@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use rtd_indexer_alt_reader::kv_loader::TransactionContents;
 use rtd_types::crypto::AuthorityStrongQuorumSignInfo;
-use rtd_types::messages_checkpoint::CheckpointContents;
 use rtd_types::messages_checkpoint::CheckpointSummary;
 
 use crate::scope::ExecutionObjectMap;
@@ -13,7 +13,9 @@ use crate::scope::ExecutionObjectMap;
 /// A checkpoint received from gRPC with pre-deserialized data for subscriber consumption.
 pub(crate) struct ProcessedCheckpoint {
     pub(crate) summary: CheckpointSummary,
-    pub(crate) contents: CheckpointContents,
+    /// The checkpoint's `CheckpointContents`, BCS-serialized as received from upstream, and served
+    /// back out as these bytes. Each transaction's user signatures are decoded from it.
+    pub(crate) contents_bcs: Bytes,
     pub(crate) signature: AuthorityStrongQuorumSignInfo,
     pub(crate) transactions: Vec<ProcessedTransaction>,
     /// Checkpoint-wide execution objects (inputs and outputs across all transactions in the
@@ -24,7 +26,6 @@ pub(crate) struct ProcessedCheckpoint {
 
 /// A transaction from a streamed checkpoint with pre-deserialized contents.
 pub(crate) struct ProcessedTransaction {
-    pub(crate) tx_sequence_number: u64,
     /// Wrapped in `Arc` so that subscribers (and resolvers within them) share a single deep
     /// copy of the per-tx contents instead of each cloning the whole `TransactionContents`.
     pub(crate) contents: Arc<TransactionContents>,

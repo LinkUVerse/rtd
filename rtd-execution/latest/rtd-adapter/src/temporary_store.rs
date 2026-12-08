@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::execution_mode::ExecutionMode;
+use crate::execution_value::ExecutionState;
 use crate::metering::gas_charger::ChargedGas;
 use crate::metering::gas_state::{StorageCharge, StorageRates};
 use move_vm_runtime::runtime::MoveRuntime;
@@ -39,6 +40,7 @@ use rtd_types::rtd_system_state::{AdvanceEpochParams, get_rtd_system_state_wrapp
 use rtd_types::transaction::{Command, GasData, TransactionKind, is_gasless_transaction};
 use rtd_types::{
     RTD_ACCUMULATOR_ROOT_OBJECT_ID, RTD_CLOCK_OBJECT_ID, RTD_DENY_LIST_OBJECT_ID,
+    RTD_FREEZE_LIST_OBJECT_ID,
     base_types::{ObjectID, ObjectRef, SequenceNumber, RtdAddress, TransactionDigest},
     digests::ObjectDigest,
     effects::EffectsObjectChange,
@@ -57,6 +59,18 @@ use invariants::InvariantChecker;
 /// Declared allowance ids per `(funder, funds type)` key.
 type AllowanceIds = BTreeMap<(RtdAddress, TypeTag), Vec<ObjectID>>;
 
+/// The declared SeizeAuth id per `(frozen address, funds type)` key. Signing allows one
+/// `WithdrawFrom::FrozenAddress` per frozen address.
+type SeizeAuthIds = BTreeMap<(RtdAddress, TypeTag), ObjectID>;
+
+/// The funds a transaction declares, as `compute_input_reservations` computes them. See
+/// `PostExecutionCheckInputs` for each field.
+struct InputReservations {
+    reservations: BTreeMap<(RtdAddress, TypeTag), u64>,
+    allowance_ids: AllowanceIds,
+    seize_auth_ids: SeizeAuthIds,
+}
+
 #[derive(Default)]
 struct PostExecutionCheckInputs {
     /// Per-`(address, type)` funds-accumulator reservation budget authorized by this transaction.
@@ -65,6 +79,9 @@ struct PostExecutionCheckInputs {
     /// The allowance ids declared per `WithdrawFrom::SenderAllowance` reservation key. Consumed by
     /// `check_ownership_invariants` to authorize Splits at non-signer keys.
     allowance_ids: AllowanceIds,
+    /// The SeizeAuth id declared per `WithdrawFrom::FrozenAddress` reservation key, used like
+    /// `allowance_ids`.
+    seize_auth_ids: SeizeAuthIds,
     /// For the advance-epoch transaction, `(epoch_fees minted, epoch_rebates burned)`; `None`
     /// for every other transaction. Needed by the expensive RTD conservation check.
     advance_epoch_gas_summary: Option<(u64, u64)>,
@@ -78,11 +95,15 @@ struct PostExecutionCheckInputs {
 impl PostExecutionCheckInputs {
     fn new(transaction: (&TransactionKind, &GasData, RtdAddress)) -> Self {
         let (transaction_kind, gas_data, transaction_signer) = transaction;
-        let (input_reservations, allowance_ids) =
-            compute_input_reservations(transaction_kind, gas_data, transaction_signer);
+        let InputReservations {
+            reservations: input_reservations,
+            allowance_ids,
+            seize_auth_ids,
+        } = compute_input_reservations(transaction_kind, gas_data, transaction_signer);
         Self {
             input_reservations,
             allowance_ids,
+            seize_auth_ids,
             advance_epoch_gas_summary: transaction_kind.get_advance_epoch_tx_gas_summary(),
             is_genesis: matches!(transaction_kind, TransactionKind::Genesis(_)),
             declared_packages: declared_packages(transaction_kind),
@@ -1188,6 +1209,19 @@ impl TemporaryStore<'_> {
     }
 }
 
+impl ExecutionState for TemporaryStore<'_> {
+    fn lamport_timestamp(&self) -> SequenceNumber {
+        self.lamport_timestamp
+    }
+
+    fn freeze_list_version(&self) -> Option<SequenceNumber> {
+        self.system_object_versions
+            .get(&RTD_FREEZE_LIST_OBJECT_ID)?;
+        let object = self.load_implicitly_read_system_object(&RTD_FREEZE_LIST_OBJECT_ID)?;
+        Some(object.version())
+    }
+}
+
 impl RuntimeObjectResolver for TemporaryStore<'_> {
     fn read_child_object(
         &self,
@@ -1266,18 +1300,18 @@ impl ImplicitSystemObjectResolver for TemporaryStore<'_> {
 }
 
 /// Compute the per-`(address, type)` funds-accumulator reservation budget authorized by the
-/// transaction, and the allowance ids declared per key. Today every funds accumulator is a
-/// `Balance<T>`, but the `(address, TypeTag)` keying lets this generalize as more accumulator
-/// types are added. Budget sources:
-/// - PTB `FundsWithdrawalArg`s for any supported accumulator type (sender, sponsor, or
-///   allowance funder as owner).
+/// transaction, and the allowance and SeizeAuth ids declared per key. Today every funds
+/// accumulator is a `Balance<T>`, but the `(address, TypeTag)` keying lets this generalize as more
+/// accumulator types are added. Budget sources:
+/// - PTB `FundsWithdrawalArg`s for any supported accumulator type (sender, sponsor, allowance
+///   funder, or frozen address as owner).
 /// - Gas paid entirely from address balance (credits `(gas_owner, Balance<RTD>)`).
 /// - Gas-data entries with coin-reservation digests (also credit `(gas_owner, Balance<RTD>)`).
 fn compute_input_reservations(
     transaction_kind: &TransactionKind,
     gas_data: &GasData,
     transaction_signer: RtdAddress,
-) -> (BTreeMap<(RtdAddress, TypeTag), u64>, AllowanceIds) {
+) -> InputReservations {
     use rtd_types::balance::Balance;
     use rtd_types::gas_coin::GAS;
     use rtd_types::transaction::{Reservation, WithdrawFrom, is_gas_paid_from_address_balance};
@@ -1285,6 +1319,7 @@ fn compute_input_reservations(
     let is_gasless = is_gasless_transaction(gas_data, transaction_kind);
     let mut reservations: BTreeMap<(RtdAddress, TypeTag), u64> = BTreeMap::new();
     let mut allowance_ids = AllowanceIds::new();
+    let mut seize_auth_ids = SeizeAuthIds::new();
     let rtd_balance_type = Balance::type_tag(GAS::type_tag());
 
     for arg in transaction_kind.get_funds_withdrawals() {
@@ -1300,6 +1335,17 @@ fn compute_input_reservations(
                     .or_default()
                     .push(allowance);
                 funder
+            }
+            WithdrawFrom::FrozenAddress {
+                seized_from,
+                seize_auth,
+            } => {
+                let prev = seize_auth_ids.insert((seized_from, ty.clone()), seize_auth);
+                debug_assert!(
+                    prev.is_none(),
+                    "Signing allows one FrozenAddress withdrawal per frozen address"
+                );
+                seized_from
             }
         };
         let Reservation::MaxAmountU64(reservation) = arg.reservation;
@@ -1325,7 +1371,11 @@ fn compute_input_reservations(
         }
     }
 
-    (reservations, allowance_ids)
+    InputReservations {
+        reservations,
+        allowance_ids,
+        seize_auth_ids,
+    }
 }
 
 /// What each `Publish`/`Upgrade` command declares about the package it writes, in command order.

@@ -71,11 +71,12 @@ pub struct NodeConfig {
     pub db_path: PathBuf,
     #[serde(default = "default_grpc_address")]
     pub network_address: Multiaddr,
-    /// The address the fullnode's HTTP server (gRPC and REST) listens on. The
-    /// key keeps its historical name from when the JSON-RPC service was also
-    /// served on this address, so that existing configs keep working.
-    #[serde(default = "default_json_rpc_address")]
-    pub json_rpc_address: SocketAddr,
+    /// Deprecated: set `rpc.http-address` instead, which takes precedence. A
+    /// fullnode whose config sets neither listens on `0.0.0.0:9000`. The key
+    /// keeps its historical name from when the JSON-RPC service was also
+    /// served on this address. Validators do not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_rpc_address: Option<SocketAddr>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rpc: Option<crate::RpcConfig>,
@@ -197,9 +198,9 @@ pub struct NodeConfig {
     pub enable_soft_bundle: bool,
 
     /// Whether the simulate API restricts returned transactions to this node's preferred
-    /// proposers (`TransactionExpiration::Validity`). Disabled by default: with it off, simulate
-    /// falls back to `ValidDuring`, or no expiration for coin-paid transactions.
-    #[serde(default)]
+    /// proposers (`TransactionExpiration::Validity`). Enabled by default. When it is false,
+    /// simulate falls back to `ValidDuring`, or no expiration for coin-paid transactions.
+    #[serde(default = "bool_true")]
     pub enable_simulate_allowed_proposers: bool,
 
     /// Lets an operator disable staggered submission on this node. The
@@ -297,6 +298,14 @@ impl Default for TransactionDriverConfig {
     }
 }
 
+/// The consensus transaction pool caps the serialized bytes of queued user-lane entries
+/// at this value when `max_pending_user_bytes` is unset.
+pub const DEFAULT_MAX_PENDING_USER_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Staggered (held) submissions may occupy this percentage of the consensus transaction
+/// pool's user-lane capacities when `staggered-held-quota-percent` is unset.
+pub const DEFAULT_STAGGERED_HELD_QUOTA_PERCENT: u8 = 75;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ConsensusTransactionPoolConfig {
@@ -326,6 +335,20 @@ pub struct ConsensusTransactionPoolConfig {
     /// A value below the longest staggered-submission hold (about 5 seconds)
     /// expires held entries before this validator can propose them.
     pub max_queue_age_secs: Option<u64>,
+
+    /// Cap on the total serialized bytes of queued user-lane entries, enforced
+    /// alongside `max_pending_transactions`. Entries are evicted lowest gas price
+    /// first to stay within it. Defaults to 256 MiB when unset; 0 disables the cap.
+    /// A non-zero value below `max_transactions_in_block_bytes` is raised to it, so
+    /// that a maximum-size bundle can always be admitted to an empty queue.
+    pub max_pending_user_bytes: Option<u64>,
+
+    /// Percentage of `max_pending_transactions` and of `max_pending_user_bytes` that
+    /// staggered (held) submissions may occupy. Held submissions over the quota are
+    /// refused with a retriable error. The rest of the capacity stays available for
+    /// submissions that this validator proposes without a hold, which cannot evict held
+    /// entries at the same gas price. Defaults to 75. Must be between 1 and 100.
+    pub staggered_held_quota_percent: Option<u8>,
 }
 
 impl Default for ConsensusTransactionPoolConfig {
@@ -336,6 +359,8 @@ impl Default for ConsensusTransactionPoolConfig {
             rate_limit_user_bytes: true,
             max_user_bytes_per_second: None,
             max_queue_age_secs: None,
+            max_pending_user_bytes: None,
+            staggered_held_quota_percent: None,
         }
     }
 }
@@ -361,6 +386,30 @@ impl ConsensusTransactionPoolConfig {
             Some(secs) => Some(Duration::from_secs(secs)),
             None => Some(Duration::from_secs(60)),
         }
+    }
+
+    pub fn max_pending_user_bytes(&self) -> Option<u64> {
+        match self.max_pending_user_bytes {
+            Some(0) => None,
+            Some(bytes) => Some(bytes),
+            None => Some(DEFAULT_MAX_PENDING_USER_BYTES),
+        }
+    }
+
+    pub fn staggered_held_quota_percent(&self) -> u8 {
+        self.staggered_held_quota_percent
+            .unwrap_or(DEFAULT_STAGGERED_HELD_QUOTA_PERCENT)
+    }
+
+    /// Checked at node startup. The pool is built at the start of each validator epoch, so
+    /// an invalid value found there would crash the node during reconfiguration.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let percent = self.staggered_held_quota_percent();
+        anyhow::ensure!(
+            (1..=100).contains(&percent),
+            "consensus-transaction-pool.staggered-held-quota-percent ({percent}) must be between 1 and 100",
+        );
+        Ok(())
     }
 }
 
@@ -904,6 +953,7 @@ pub fn default_zklogin_oauth_providers() -> BTreeMap<Chain, BTreeSet<String>> {
         "AwsTenant-region:eu-west-3-tenant_id:eu-west-3_gGVCx53Es".to_string(), // Trace, external partner
         "EveFrontier".to_string(),
         "TestEveFrontier".to_string(),
+        "PtuEveFrontier".to_string(),
         "AwsTenant-region:ap-southeast-1-tenant_id:ap-southeast-1_2QQPyQXDz".to_string(), // Decot, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_Bpct2JyBg".to_string(), // test Gamma Prime, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_4HdQTpt3E".to_string(), // Gamma Prime, external partner
@@ -925,6 +975,7 @@ pub fn default_zklogin_oauth_providers() -> BTreeMap<Chain, BTreeSet<String>> {
         "FanTV".to_string(),
         "EveFrontier".to_string(),
         "TestEveFrontier".to_string(),
+        "PtuEveFrontier".to_string(),
         "AwsTenant-region:ap-southeast-1-tenant_id:ap-southeast-1_2QQPyQXDz".to_string(), // Decot, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_Bpct2JyBg".to_string(), // test Gamma Prime, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_4HdQTpt3E".to_string(), // Gamma Prime, external partner
@@ -963,7 +1014,7 @@ pub fn default_admin_interface_port() -> u16 {
     1337
 }
 
-pub fn default_json_rpc_address() -> SocketAddr {
+pub fn default_fullnode_http_address() -> SocketAddr {
     use std::net::{IpAddr, Ipv4Addr};
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 9000)
 }
@@ -982,10 +1033,6 @@ pub fn bool_true() -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
 }
 
 impl Config for NodeConfig {}
@@ -1057,6 +1104,17 @@ impl NodeConfig {
 
     pub fn consensus_config(&self) -> Option<&ConsensusConfig> {
         self.consensus_config.as_ref()
+    }
+
+    /// The address a fullnode serves plaintext RPC on: `rpc.http-address`,
+    /// then the deprecated `json-rpc-address`, then `0.0.0.0:9000`. Validators
+    /// serve plaintext only on `rpc.http-address`.
+    pub fn fullnode_http_address(&self) -> SocketAddr {
+        self.rpc
+            .as_ref()
+            .and_then(|rpc| rpc.http_address)
+            .or(self.json_rpc_address)
+            .unwrap_or_else(default_fullnode_http_address)
     }
 
     /// Returns the node role as declared by configuration. This is the
@@ -1345,19 +1403,22 @@ pub struct AuthorityStorePruningConfig {
     /// Number of per-checkpoint RocksDB snapshots the embedded RPC store
     /// retains in memory. The store's synchronizer takes a snapshot each
     /// time every pipeline in its cohort has committed a checkpoint; once
-    /// this many are retained, each new one evicts the oldest. Zero (the
-    /// default) disables snapshotting.
+    /// this many are retained, each new one evicts the oldest. Zero
+    /// disables snapshotting.
     ///
-    /// Nothing reads these snapshots yet; they are intended to back
-    /// consistent pagination for the RPC store's live-index reads.
-    /// Retaining them prevents compaction from dropping keys overwritten
-    /// or deleted after the oldest retained snapshot, and from combining
-    /// merge operands that a snapshot separates, so a key merged in many
-    /// checkpoints (a balance, the current bitmap bucket) keeps up to one
-    /// operand per checkpoint in the window for reads to fold. Larger
-    /// values therefore cost disk space, compaction work, and read latency.
-    /// At ~4 checkpoints per second, 15,000 snapshots span about an hour.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// These snapshots back consistent pagination and checkpoint-pinned
+    /// reads on `StateService`. Retaining them prevents compaction from
+    /// dropping keys overwritten or deleted after the oldest retained
+    /// snapshot, and from combining merge operands that a snapshot
+    /// separates, so a key merged in many checkpoints (a balance, the
+    /// current bitmap bucket) keeps up to one operand per checkpoint in
+    /// the window for reads to fold. Larger values therefore cost disk
+    /// space, compaction work, and read latency. At ~4 checkpoints per
+    /// second, the default of 15,000 snapshots spans about an hour.
+    #[serde(
+        default = "default_rpc_store_num_checkpoint_snapshots_to_retain",
+        skip_serializing_if = "is_default_rpc_store_num_checkpoint_snapshots_to_retain"
+    )]
     pub rpc_store_num_checkpoint_snapshots_to_retain: usize,
     /// number of epochs to keep the latest version of transactions and effects for
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1393,6 +1454,16 @@ fn default_periodic_compaction_threshold_days() -> Option<usize> {
     Some(1)
 }
 
+const DEFAULT_RPC_STORE_NUM_CHECKPOINT_SNAPSHOTS_TO_RETAIN: usize = 15_000;
+
+fn default_rpc_store_num_checkpoint_snapshots_to_retain() -> usize {
+    DEFAULT_RPC_STORE_NUM_CHECKPOINT_SNAPSHOTS_TO_RETAIN
+}
+
+fn is_default_rpc_store_num_checkpoint_snapshots_to_retain(value: &usize) -> bool {
+    *value == DEFAULT_RPC_STORE_NUM_CHECKPOINT_SNAPSHOTS_TO_RETAIN
+}
+
 impl Default for AuthorityStorePruningConfig {
     fn default() -> Self {
         Self {
@@ -1404,7 +1475,8 @@ impl Default for AuthorityStorePruningConfig {
             max_transactions_in_batch: default_max_transactions_in_batch(),
             periodic_compaction_threshold_days: None,
             rpc_store_bitmap_periodic_compaction_days: None,
-            rpc_store_num_checkpoint_snapshots_to_retain: 0,
+            rpc_store_num_checkpoint_snapshots_to_retain:
+                default_rpc_store_num_checkpoint_snapshots_to_retain(),
             num_epochs_to_retain_for_checkpoints: if cfg!(msim) { Some(2) } else { None },
             killswitch_tombstone_pruning: false,
             smooth: true,
@@ -1910,8 +1982,9 @@ mod tests {
     use rtd_types::crypto::{AuthorityKeyPair, NetworkKeyPair, RtdKeyPair, get_key_pair_from_rng};
 
     use super::{
-        AuthorityStorePruningConfig, ConsensusTransactionPoolConfig, ExecutionTimeObserverConfig,
-        Genesis, StateArchiveConfig,
+        AuthorityStorePruningConfig, ConsensusTransactionPoolConfig,
+        DEFAULT_MAX_PENDING_USER_BYTES, DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+        ExecutionTimeObserverConfig, Genesis, StateArchiveConfig,
     };
     use crate::NodeConfig;
 
@@ -1971,6 +2044,37 @@ mod tests {
     }
 
     #[test]
+    fn rpc_store_num_checkpoint_snapshots_to_retain_defaults_and_disable() {
+        assert_eq!(
+            AuthorityStorePruningConfig::default().rpc_store_num_checkpoint_snapshots_to_retain,
+            15_000
+        );
+
+        let omitted: AuthorityStorePruningConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(omitted.rpc_store_num_checkpoint_snapshots_to_retain, 15_000);
+
+        let disabled: AuthorityStorePruningConfig =
+            serde_yaml::from_str("rpc-store-num-checkpoint-snapshots-to-retain: 0").unwrap();
+        assert_eq!(disabled.rpc_store_num_checkpoint_snapshots_to_retain, 0);
+        let serialized_disabled = serde_yaml::to_string(&disabled).unwrap();
+        let round_tripped_disabled: AuthorityStorePruningConfig =
+            serde_yaml::from_str(&serialized_disabled).unwrap();
+        assert_eq!(
+            round_tripped_disabled.rpc_store_num_checkpoint_snapshots_to_retain,
+            0
+        );
+
+        let configured: AuthorityStorePruningConfig =
+            serde_yaml::from_str("rpc-store-num-checkpoint-snapshots-to-retain: 42").unwrap();
+        let serialized = serde_yaml::to_string(&configured).unwrap();
+        let round_tripped: AuthorityStorePruningConfig = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(
+            round_tripped.rpc_store_num_checkpoint_snapshots_to_retain,
+            42
+        );
+    }
+
+    #[test]
     fn max_queue_age_defaults_and_disable() {
         let default = ConsensusTransactionPoolConfig::default();
         assert_eq!(default.max_queue_age(), Some(Duration::from_secs(60)));
@@ -1995,6 +2099,49 @@ mod tests {
         assert_eq!(parsed.max_queue_age(), Some(Duration::from_secs(5)));
         let omitted: ConsensusTransactionPoolConfig = serde_yaml::from_str("{}").unwrap();
         assert_eq!(omitted.max_queue_age(), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn max_pending_user_bytes_defaults_and_disable() {
+        let default = ConsensusTransactionPoolConfig::default();
+        assert_eq!(
+            default.max_pending_user_bytes(),
+            Some(DEFAULT_MAX_PENDING_USER_BYTES)
+        );
+
+        let configured = ConsensusTransactionPoolConfig {
+            max_pending_user_bytes: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(configured.max_pending_user_bytes(), Some(1024));
+
+        let disabled = ConsensusTransactionPoolConfig {
+            max_pending_user_bytes: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(disabled.max_pending_user_bytes(), None);
+    }
+
+    #[test]
+    fn staggered_held_quota_percent_defaults() {
+        let omitted: ConsensusTransactionPoolConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(
+            omitted.staggered_held_quota_percent(),
+            DEFAULT_STAGGERED_HELD_QUOTA_PERCENT
+        );
+        let parsed: ConsensusTransactionPoolConfig =
+            serde_yaml::from_str("staggered-held-quota-percent: 100").unwrap();
+        assert_eq!(parsed.staggered_held_quota_percent(), 100);
+        parsed.validate().unwrap();
+        omitted.validate().unwrap();
+
+        for invalid in [0, 101] {
+            let config = ConsensusTransactionPoolConfig {
+                staggered_held_quota_percent: Some(invalid),
+                ..Default::default()
+            };
+            assert!(config.validate().is_err(), "{invalid} was accepted");
+        }
     }
 
     #[test]

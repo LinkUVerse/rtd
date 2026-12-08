@@ -341,8 +341,8 @@ pub fn native_reverse(
     ty_args: Vec<Type>,
     mut args: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    debug_assert!(ty_args.len() == 1);
-    debug_assert!(args.len() == 1);
+    safe_assert_eq!(ty_args.len(), 1);
+    safe_assert_eq!(args.len(), 1);
 
     native_charge_gas_early_exit!(context, gas_params.base);
 
@@ -401,8 +401,8 @@ pub fn native_keep_range(
     ty_args: Vec<Type>,
     mut args: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    debug_assert!(ty_args.len() == 1);
-    debug_assert!(args.len() == 3);
+    safe_assert_eq!(ty_args.len(), 1);
+    safe_assert_eq!(args.len(), 3);
 
     native_charge_gas_early_exit!(context, gas_params.base);
 
@@ -444,6 +444,7 @@ pub fn make_native_keep_range(gas_params: KeepRangeGasParameters) -> NativeFunct
 #[derive(Debug, Clone)]
 pub struct CopyRangeGasParameters {
     pub base: InternalGas,
+    pub per_abstract_memory_unit: Option<InternalGas>,
 }
 
 pub fn native_copy_range(
@@ -452,19 +453,28 @@ pub fn native_copy_range(
     ty_args: Vec<Type>,
     mut args: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    debug_assert!(ty_args.len() == 1);
-    debug_assert!(args.len() == 3);
+    safe_assert_eq!(ty_args.len(), 1);
+    safe_assert_eq!(args.len(), 3);
 
     native_charge_gas_early_exit!(context, gas_params.base);
 
     let j = checked_as!(pop_arg!(args, u64), usize)?;
     let i = checked_as!(pop_arg!(args, u64), usize)?;
     let v = pop_arg!(args, VectorRef);
+    let ty = ty_args.safe_get(0)?;
+
+    if let Some(per_abstract_memory_unit) = gas_params.per_abstract_memory_unit
+        && let Ok(size) = v.copy_range_abstract_memory_size(i, j, ty)
+    {
+        native_charge_gas_early_exit!(
+            context,
+            per_abstract_memory_unit.saturating_mul(u64::from(size))
+        );
+    }
 
     NativeResult::map_partial_vm_result_one(
         context.gas_used(),
-        v.copy_range(i, j, ty_args.safe_get(0)?)
-            .map_err(native_error_to_abort),
+        v.copy_range(i, j, ty).map_err(native_error_to_abort),
     )
 }
 
@@ -505,8 +515,8 @@ pub fn native_replace_range(
     ty_args: Vec<Type>,
     mut args: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    debug_assert!(ty_args.len() == 1);
-    debug_assert!(args.len() == 4);
+    safe_assert_eq!(ty_args.len(), 1);
+    safe_assert_eq!(args.len(), 4);
 
     native_charge_gas_early_exit!(context, gas_params.base);
 

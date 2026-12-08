@@ -5,13 +5,17 @@ pub mod deny;
 
 pub use checked::*;
 
+#[cfg(test)]
+#[path = "unit_tests/check_objects_tests.rs"]
+mod check_objects_tests;
+
 #[rtd_macros::with_checked_arithmetic]
 mod checked {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
     use rtd_config::verifier_signing_config::VerifierSigningConfig;
     use rtd_protocol_config::ProtocolConfig;
-    use rtd_types::base_types::{ObjectID, ObjectRef};
+    use rtd_types::base_types::{EpochId, ObjectID, ObjectRef};
     use rtd_types::error::{RtdResult, UserInputError, UserInputResult};
     use rtd_types::executable_transaction::VerifiedExecutableTransaction;
     use rtd_types::gas::{check_gas_budget_and_balance, check_gas_price};
@@ -26,10 +30,11 @@ mod checked {
         RTD_ACCUMULATOR_ROOT_OBJECT_ID, RTD_ADDRESS_ALIAS_STATE_OBJECT_ID, RTD_BRIDGE_OBJECT_ID,
         RTD_CLOCK_OBJECT_ID, RTD_COIN_REGISTRY_OBJECT_ID, RTD_DENY_LIST_OBJECT_ID,
         RTD_DISPLAY_REGISTRY_OBJECT_ID, RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID,
-        RTD_RANDOMNESS_STATE_OBJECT_ID, RTD_SYSTEM_STATE_OBJECT_ID,
+        RTD_FREEZE_LIST_OBJECT_ID, RTD_RANDOMNESS_STATE_OBJECT_ID, RTD_SYSTEM_STATE_OBJECT_ID,
     };
     use rtd_types::{
         base_types::{SequenceNumber, RtdAddress},
+        coin_regulation::{seized_coin_address, sender_seize_auths},
         coin_reservation::ParsedDigest,
         error::RtdError,
         fp_bail, fp_ensure,
@@ -52,6 +57,7 @@ mod checked {
     pub fn check_transaction_input(
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
         transaction: &TransactionData,
         input_objects: InputObjects,
         receiving_objects: &ReceivingObjects,
@@ -61,6 +67,7 @@ mod checked {
         check_transaction_input_inner(
             protocol_config,
             reference_gas_price,
+            epoch,
             transaction,
             &input_objects,
             &[],
@@ -88,11 +95,13 @@ mod checked {
         input_objects: InputObjects,
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
     ) -> RtdResult<CheckedInputObjects> {
         let transaction = cert.data().transaction_data();
         check_transaction_input_inner(
             protocol_config,
             reference_gas_price,
+            epoch,
             transaction,
             &input_objects,
             &[],
@@ -111,9 +120,9 @@ mod checked {
         config: &ProtocolConfig,
         transaction: &TransactionData,
         input_objects: InputObjects,
-        // TODO: check ReceivingObjects for dev inspect?
-        _receiving_objects: ReceivingObjects,
+        receiving_objects: ReceivingObjects,
         reference_gas_price: u64,
+        epoch: EpochId,
     ) -> RtdResult<CheckedInputObjects> {
         let kind = transaction.kind();
         kind.validity_check(config)?;
@@ -149,6 +158,26 @@ mod checked {
             &transaction.gas_data().payment,
             transaction,
         )?;
+        if config.enable_coin_regulation() {
+            transaction.check_seize_auth_inputs(&input_objects, epoch)?;
+        }
+
+        let input_object_ids: HashSet<ObjectID> = input_objects
+            .object_kinds()
+            .map(|k| k.object_id())
+            .collect();
+        let mut seen_receiving: HashSet<ObjectID> = HashSet::new();
+        for receiving_object in receiving_objects.iter() {
+            let (receiving_id, version, _) = receiving_object.object_ref;
+            fp_ensure!(
+                version < SequenceNumber::MAX,
+                UserInputError::InvalidSequenceNumber.into()
+            );
+            fp_ensure!(
+                !input_object_ids.contains(&receiving_id) && seen_receiving.insert(receiving_id),
+                UserInputError::DuplicateObjectRefInput.into()
+            );
+        }
 
         Ok(input_objects.into_checked())
     }
@@ -157,6 +186,7 @@ mod checked {
     fn check_transaction_input_inner(
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
         transaction: &TransactionData,
         input_objects: &InputObjects,
         // Overrides the gas objects in the transaction.
@@ -175,7 +205,12 @@ mod checked {
             gas,
             transaction,
         )?;
-        check_objects(transaction, input_objects, protocol_config)?;
+        // Unlike allowances, nothing in Move authorizes a seize, so certificates are checked too.
+        // `check_objects` relies on it allowing one SeizeAuth per frozen address.
+        if protocol_config.enable_coin_regulation() {
+            transaction.check_seize_auth_inputs(input_objects, epoch)?;
+        }
+        check_objects(transaction, input_objects, protocol_config, epoch)?;
         check_replay_protection(transaction, input_objects)?;
 
         if protocol_config.enable_gasless() && transaction.is_gasless_transaction() {
@@ -391,12 +426,14 @@ mod checked {
     }
 
     /// Check all the objects used in the transaction against the database, and ensure
-    /// that they are all the correct version and number.
+    /// that they are all the correct version and number. An owned coin that the sender seizes may
+    /// belong to another address.
     #[instrument(level = "trace", skip_all)]
-    fn check_objects(
+    pub(crate) fn check_objects(
         transaction: &TransactionData,
         objects: &InputObjects,
         protocol_config: &ProtocolConfig,
+        epoch: EpochId,
     ) -> UserInputResult<()> {
         // We require that mutable objects cannot show up more than once.
         let mut used_objects: HashSet<RtdAddress> = HashSet::new();
@@ -429,6 +466,12 @@ mod checked {
 
         let gas_coins: HashSet<ObjectID> =
             HashSet::from_iter(transaction.gas().iter().map(|obj_ref| obj_ref.0));
+        // The SeizeAuths that let the sender use coins of frozen addresses or frozen coin IDs.
+        let seize_auths = sender_seize_auths(
+            transaction.sender(),
+            epoch,
+            objects.iter().filter_map(|o| o.as_object()),
+        );
         for object in objects.iter() {
             let input_object_kind = object.input_object_kind;
 
@@ -437,6 +480,15 @@ mod checked {
                     // For Gas Object, we check the object is owned by gas owner
                     let owner_address = if gas_coins.contains(&object.id()) {
                         transaction.gas_owner()
+                    } else if protocol_config.enable_coin_regulation()
+                        && let Owner::AddressOwner(coin_owner)
+                        | Owner::ConsensusAddressOwner {
+                            owner: coin_owner, ..
+                        } = &object.owner
+                        && seized_coin_address(&seize_auths, transaction.sender(), object).is_some()
+                    {
+                        // The sender's SeizeAuth stands in for the coin owner's signature.
+                        *coin_owner
                     } else {
                         transaction.sender()
                     };
@@ -566,6 +618,8 @@ mod checked {
                         // System objects that can be taken mutably
                         (RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID, _)
                             if protocol_config.enable_forwarding_addresses() => (),
+                        (RTD_FREEZE_LIST_OBJECT_ID, _)
+                            if protocol_config.enable_coin_regulation() => (),
                         (RTD_SYSTEM_STATE_OBJECT_ID, _)
                         | (RTD_ADDRESS_ALIAS_STATE_OBJECT_ID, _)
                         | (RTD_COIN_REGISTRY_OBJECT_ID, _)

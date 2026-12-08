@@ -17,3 +17,6 @@ rtd-types.workspace = true
 tracing.workspace = true
 rtd-execution.workspace = true
 fastcrypto-zkp.workspace = true
+
+[dev-dependencies]
+bcs.workspace = true

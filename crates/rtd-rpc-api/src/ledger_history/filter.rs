@@ -43,14 +43,30 @@ use crate::proto::google::rpc::bad_request::FieldViolation;
 /// `Sender(X) OR AffectedAddress(X)`. A term ANDs its literals, so a term with
 /// `k` positive `AffectedAddress` literals is an AND of `k` two-way ORs.
 /// Rewriting it as an OR of ANDs takes one term per combination of choices,
-/// `2^k` terms.
+/// `2^k` terms. For example, with `k = 2` (`S` = `Sender`, `A` =
+/// `AffectedAddress`):
+///
+/// ```text
+/// (S(X) OR A(X)) AND (S(Y) OR A(Y))
+///   = (S(X) AND S(Y)) OR (S(X) AND A(Y)) OR (A(X) AND S(Y)) OR (A(X) AND A(Y))
+/// ```
+///
+/// The terms grow as `2^k`, but the distinct dimension keys grow as `2k`
+/// (`S(X)`, `A(X)`, `S(Y)`, `A(Y)` above), and identical keys are scanned once
+/// regardless of how many terms reference them. So storage reads grow by one
+/// scanned leaf per `AffectedAddress` literal, and this cap bounds only the
+/// in-memory term combination work (bitmap evaluation and per-subscriber live
+/// matching). 64 admits up to six positive `AffectedAddress` literals ANDed in
+/// a single term, far beyond any practical filter.
 const MAX_EXPANDED_TRANSACTION_TERMS: usize = 64;
 
 /// Convert a proto `TransactionFilter` DNF filter into a `BitmapQuery`.
 ///
-/// `max_literals` caps the total number of literals across all terms. Each
-/// literal can become one bitmap dimension stream, so this prevents one
-/// filter from monopolizing bitmap scan fanout.
+/// `max_literals` caps the total number of literals across all terms of the
+/// request. Each literal becomes one bitmap dimension stream, except
+/// `AffectedAddress`, which also scans the `Sender` dimension (see
+/// `MAX_EXPANDED_TRANSACTION_TERMS`), so this prevents one filter from
+/// monopolizing bitmap scan fanout.
 pub fn transaction_filter_to_query(
     filter: &TransactionFilter,
     max_literals: usize,
@@ -67,7 +83,7 @@ pub fn transaction_filter_to_query(
     )?;
     validate_expanded_term_count(&filter.terms)?;
 
-    let mut terms = Vec::new();
+    let mut terms = Vec::with_capacity(filter.terms.len());
     for term in &filter.terms {
         transaction_term_to_query(term, &mut terms)?;
     }
@@ -188,6 +204,8 @@ fn transaction_term_to_query(
 ) -> Result<(), RpcError> {
     const FIELD: &str = "filter.terms.literals";
 
+    // Every expanded term keeps one include per positive literal, so whether
+    // a term needs the universe anchor depends only on the original literals.
     let has_include = term.literals.iter().any(|literal| !literal.negated);
 
     let mut prefix = Vec::with_capacity(term.literals.len() + usize::from(!has_include));
@@ -196,7 +214,7 @@ fn transaction_term_to_query(
     // universe needs no stored marker — backends synthesize full buckets for
     // the `TxUniverse` key at scan time. The synthetic include anchors the
     // term so the merge-join driver's floor advances through every bucket in
-    // range.
+    // range. `expect` is sound for the same reason as the event-side synthesis.
     if !has_include {
         prefix.push(
             BitmapLiteral::include(encode_dimension_key(
@@ -715,6 +733,7 @@ mod tests {
                 ],
             ]
         );
+        // Four terms, but only one extra scanned leaf per address.
         assert_eq!(query.unique_leaf_count(), 4);
     }
 
@@ -727,6 +746,8 @@ mod tests {
                     .collect(),
             )
         };
+        // Most positive `AffectedAddress` literals one term can hold. The
+        // literal limit is raised so only the expansion cap can reject.
         let splits = MAX_EXPANDED_TRANSACTION_TERMS.ilog2();
         let max_literals = 2 * splits as usize + 2;
 
@@ -734,6 +755,7 @@ mod tests {
         let query = transaction_filter_to_query(&filter, max_literals).unwrap();
         assert_eq!(query.terms().len(), 1 << splits);
 
+        // Over the cap within one term, or summed across terms.
         for filter in [
             tx_filter_with_terms(vec![affected_term(splits + 1)]),
             tx_filter_with_terms(vec![affected_term(splits), affected_term(1)]),
@@ -744,6 +766,8 @@ mod tests {
             assert_eq!(error.code, tonic::Code::InvalidArgument as i32);
         }
 
+        // Terms without a positive `AffectedAddress` literal do not count
+        // toward the cap.
         let plain_terms = MAX_EXPANDED_TRANSACTION_TERMS + 1;
         let filter = tx_filter_with_terms(
             (0..plain_terms)

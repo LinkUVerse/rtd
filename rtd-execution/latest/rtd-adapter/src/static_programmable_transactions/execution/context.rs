@@ -13,7 +13,10 @@ use crate::{
     static_programmable_transactions::{
         env::Env,
         execution::{
-            self, trace_utils,
+            self,
+            balance_tracking::{self, ObjectData},
+            coin_regulation::{self, AddressBalanceSeizes, SeizedCoins},
+            trace_utils,
             values::{Local, Locals, Value},
         },
         linkage::resolved_linkage::{ExecutableLinkage, ResolvedLinkage},
@@ -58,8 +61,9 @@ use std::{
     sync::Arc,
 };
 use rtd_move_natives::object_runtime::{
-    self, LoadedRuntimeObject, MoveAccumulatorAction, MoveAccumulatorEvent, MoveAccumulatorValue,
-    ObjectRuntime, RuntimeResults, get_all_uids, max_event_error,
+    self, BalanceTotals, LoadedRuntimeObject, MoveAccumulatorAction, MoveAccumulatorEvent,
+    MoveAccumulatorValue, ObjectRuntime, RuntimeResults, layout_contains_balance, max_event_error,
+    merge_totals, object_contents,
 };
 use rtd_protocol_config::ProtocolConfig;
 use rtd_types::{
@@ -71,6 +75,7 @@ use rtd_types::{
         MoveObjectType, ObjectID, RESOLVED_ASCII_STR, RESOLVED_UTF8_STR, SequenceNumber,
         RtdAddress, TxContext,
     },
+    coin_regulation::{SeizeAuths, sender_seize_auths},
     effects::{AccumulatorAddress, AccumulatorValue, AccumulatorWriteV1},
     error::{ExecutionError, ExecutionErrorTrait, SafeIndex, command_argument_error},
     event::Event,
@@ -276,6 +281,12 @@ where
     locations: Locations,
     /// Tracks where the gas coin was sent, if it was moved by value
     gas_coin_transfer: Option<GasCoinTransfer>,
+    /// The sender's usable SeizeAuth inputs
+    seize_auths: SeizeAuths,
+    address_balance_seizes: AddressBalanceSeizes,
+    seized_coins: SeizedCoins,
+    /// The ID of every `Receiving` input, whether or not it is received.
+    receiving_ids: Vec<ObjectID>,
 }
 
 impl Locations {
@@ -340,6 +351,7 @@ where
         input_withdrawal_metadata: Vec<T::WithdrawalInput>,
         pure_input_metadata: Vec<T::PureInput>,
         receiving_input_metadata: Vec<T::ReceivingInput>,
+        receiving_ids: Vec<ObjectID>,
     ) -> Result<Self, Mode::Error>
     where
         'pc: 'state,
@@ -353,6 +365,20 @@ where
             object_values.push(Some(v));
         }
         let object_inputs = Locals::new(object_values)?;
+        let input_objects = input_object_metadata
+            .iter()
+            .map(|(_, m)| env.read_object(&m.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (seize_auths, seized_coins) = {
+            let tx_context = tx_context.borrow();
+            let sender = tx_context.sender();
+            let seize_auths =
+                sender_seize_auths(sender, tx_context.epoch(), input_objects.iter().copied());
+            let seized_coins = coin_regulation::seized_coins(&seize_auths, sender, input_objects)?;
+            (seize_auths, seized_coins)
+        };
+        let address_balance_seizes =
+            address_balance_seizes(&seize_auths, &input_withdrawal_metadata)?;
         let mut withdrawal_values = Vec::with_capacity(input_withdrawal_metadata.len());
         for withdrawal_input in &input_withdrawal_metadata {
             let v = load_withdrawal_arg(gas_meter, env, withdrawal_input)?;
@@ -413,6 +439,7 @@ where
             env.protocol_config,
             metrics.clone(),
             tx_context.clone(),
+            Mode::TRACK_BALANCES,
         )?;
         if let Some(new_gas_coin_id) = new_gas_coin_id {
             // If we created a new gas coin for the transaction,
@@ -456,6 +483,10 @@ where
                 results: vec![],
             },
             gas_coin_transfer: None,
+            seize_auths,
+            address_balance_seizes,
+            seized_coins,
+            receiving_ids,
         })
     }
 
@@ -485,6 +516,17 @@ where
         let mut by_value_shared_objects = BTreeSet::new();
         let mut consensus_owner_objects = BTreeMap::new();
         let mut gas_payment_location = None;
+        let mut input_owners = vec![];
+        let mut withdrawal_addresses = vec![];
+        let mut withdrawal_coin_types = BTreeSet::new();
+        for withdrawal in &self.locations.input_withdrawal_metadata {
+            withdrawal_addresses.push(withdrawal.source.source_account().into());
+            if let T::WithdrawalSource::Allowance { id, .. } = &withdrawal.source {
+                withdrawal_addresses.push((*id).into());
+            }
+            let funds_type = withdrawal_funds_type(&withdrawal.ty)?;
+            withdrawal_coin_types.extend(Balance::maybe_get_balance_type_param(&funds_type));
+        }
         let gas = gas
             .map(|(payment_location, m, mut g)| {
                 gas_payment_location = Some(payment_location);
@@ -516,6 +558,9 @@ where
                 version,
                 type_,
             } = metadata;
+            if !newly_created {
+                input_owners.push((id, owner.clone()));
+            }
             if !refined_permissions.can_use_mutably() {
                 continue;
             }
@@ -540,7 +585,10 @@ where
                 )?;
             } else if owner.is_shared() {
                 by_value_shared_objects.insert(id);
-            } else if matches!(owner, Owner::ConsensusAddressOwner { .. }) {
+            } else if matches!(owner, Owner::ConsensusAddressOwner { .. })
+                && !self.seized_coins.contains(&id)
+            {
+                // The sender may use a seized coin, which it does not own.
                 consensus_owner_objects.insert(id, owner.clone());
             }
         }
@@ -551,6 +599,10 @@ where
             tx_context,
             gas_meter,
             user_events,
+            metrics,
+            seize_auths,
+            address_balance_seizes,
+            receiving_ids,
             ..
         } = self;
         let ref_context: &RefCell<TxContext> = &tx_context;
@@ -566,6 +618,7 @@ where
             })?
             .remove()
             .map_err(|e| env.convert_vm_error(e.finish(Location::Undefined)))?;
+        let generated_ids = object_runtime.generated_object_ids();
 
         let RuntimeResults {
             mut writes,
@@ -576,6 +629,7 @@ where
             mut accumulator_events,
             settlement_input_rtd,
             settlement_output_rtd,
+            balances_before,
         } = object_runtime.finish()?;
         assert_invariant!(
             loaded_runtime_objects
@@ -618,6 +672,7 @@ where
         loaded_runtime_objects.extend(loaded_child_objects);
 
         let mut written_objects = BTreeMap::new();
+        let mut balances_after = BalanceTotals::new();
 
         let (writeout_vm, ty_linkage) =
             Self::make_writeout_vm(env, writes.values().map(|(_, ty, _)| ty.clone()))?;
@@ -645,6 +700,15 @@ where
                     bytes,
                 )?
             };
+            if Mode::TRACK_BALANCES {
+                Self::add_written_balances(
+                    env,
+                    &writeout_vm,
+                    &ty_linkage,
+                    &mut balances_after,
+                    &move_object,
+                )?;
+            }
             let object = Object::new_move(move_object, recipient, tx_digest);
             written_objects.insert(id, object);
         }
@@ -662,10 +726,14 @@ where
             written_objects.insert(id, package_obj);
         }
 
-        Ok(execution::context::finish(
+        let loaded_runtime_object_ids = loaded_runtime_objects.keys().copied().collect();
+        let mut freeze_list_reads =
+            coin_regulation::FreezeListReads::new(env.protocol_config, &metrics.limits_metrics);
+        let results = execution::context::finish(
             env.protocol_config,
             env.state_view,
             gas_meter,
+            &mut freeze_list_reads,
             tx_context,
             &by_value_shared_objects,
             &consensus_owner_objects,
@@ -677,7 +745,70 @@ where
             accumulator_events,
             settlement_input_rtd,
             settlement_output_rtd,
-        )?)
+        )?;
+        let Some(balances_before) = balances_before else {
+            return Ok(results);
+        };
+        let (before, contained_uids) = balances_before
+            .finish()
+            .map_err(|e| make_invariant_violation!("{e}"))?;
+        let ExecutionResults::V2(results_v2) = &results else {
+            invariant_violation!("Expected V2 execution results");
+        };
+        let objects = ObjectData {
+            transaction_addresses: [tx_context.sender()]
+                .into_iter()
+                .chain(tx_context.sponsor())
+                .chain(withdrawal_addresses)
+                .chain(receiving_ids.into_iter().map(RtdAddress::from))
+                .collect(),
+            inputs: input_owners,
+            loaded_runtime_objects: loaded_runtime_object_ids,
+            contained_uids,
+            generated_ids,
+            results: results_v2,
+        };
+        let balance_tracking = balance_tracking::finish(before, balances_after, objects)?;
+        if env.protocol_config.enable_coin_regulation() {
+            coin_regulation::check_address_balance_seizes(
+                &seize_auths,
+                &address_balance_seizes,
+                &results_v2.accumulator_events,
+            )?;
+            coin_regulation::check(
+                env.state_view,
+                &balance_tracking,
+                &withdrawal_coin_types,
+                &seize_auths,
+                &mut freeze_list_reads,
+            )?;
+        }
+        Ok(results)
+    }
+
+    /// Adds the balances in a written object to `totals`. Its UIDs are not needed: each was walked
+    /// when loaded or is a generated ID.
+    ///
+    /// `vm` must be the writeout VM, since only it can load types from newly published packages.
+    fn add_written_balances(
+        env: &Env<'pc, 'vm, 'state, 'linkage, 'extension, Mode>,
+        vm: &MoveVM,
+        linkage: &ExecutableLinkage,
+        totals: &mut BalanceTotals,
+        object: &MoveObject,
+    ) -> Result<(), Mode::Error> {
+        let contents = object_contents(object, true, || {
+            let tag = TypeTag::Struct(Box::new(object.type_().clone().into()));
+            let layout = vm
+                .annotated_type_layout(&tag)
+                .map_err(|e| env.convert_linked_vm_error(e, linkage))?;
+            Ok::<_, Mode::Error>(layout_contains_balance(&layout).then_some(layout))
+        })?
+        .map_err(|e| {
+            make_invariant_violation!("Unable to retrieve balances for object. Got error: {e}")
+        })?;
+        merge_totals(totals, &contents.balances).map_err(|e| make_invariant_violation!("{e}"))?;
+        Ok(())
     }
 
     pub fn take_user_events(
@@ -790,6 +921,26 @@ where
             } => {
                 if local.is_invalid()? {
                     let v = load_pure_value(self.gas_meter, self.env, bytes, metadata)?;
+                    if Mode::allow_arbitrary_values() {
+                        let layout = self.env.fully_annotated_layout(&metadata.ty)?;
+                        let uids = object_runtime::walk_contents(&layout, bytes, false)
+                            .map_err(|e| {
+                                make_invariant_violation!(
+                                    "Unable to find UIDs in a pure value: {e}"
+                                )
+                            })?
+                            .uids;
+                        let version = self
+                            .env
+                            .state_view
+                            .lamport_timestamp()
+                            .one_before()
+                            .ok_or_else(|| {
+                                make_invariant_violation!("Lamport version must be positive")
+                            })?;
+                        object_runtime_mut!(self)?
+                            .record_synthetic_uids_for_arbitrary_values(uids, version);
+                    }
                     local.store(v)?;
                 }
                 local
@@ -1642,16 +1793,15 @@ fn load_object_arg_impl<Mode: ExecutionMode>(
         invariant_violation!("Expected a Move object");
     };
     assert_expected_move_object_type(&object_metadata.type_, move_obj.type_())?;
-    let contained_uids = {
-        let fully_annotated_layout = env.fully_annotated_layout(&ty)?;
-        get_all_uids(&fully_annotated_layout, move_obj.contents()).map_err(|e| {
-            make_invariant_violation!("Unable to retrieve UIDs for object. Got error: {e}")
-        })?
-    };
+    let contents = object_contents(move_obj, Mode::TRACK_BALANCES, || {
+        env.fully_annotated_layout(&ty).map(Some)
+    })?
+    .map_err(|e| make_invariant_violation!("Unable to retrieve UIDs for object. Got error: {e}"))?;
     input_object_map.insert(
         id,
         object_runtime::InputObject {
-            contained_uids,
+            contained_uids: contents.uids,
+            balances: contents.balances,
             version,
             owner,
         },
@@ -1661,6 +1811,62 @@ fn load_object_arg_impl<Mode: ExecutionMode>(
     charge_gas_!(meter, env, charge_copy_loc, &v)?;
     charge_gas_!(meter, env, charge_store_loc, &v)?;
     Ok((object_metadata, v))
+}
+
+/// The funds type `F` of a `Withdrawal<F>` or `AllowanceWithdrawal<F>` input type.
+fn withdrawal_funds_type(ty: &Type) -> Result<TypeTag, ExecutionError> {
+    let Type::Datatype(dt) = ty else {
+        invariant_violation!("Withdrawal input must be a datatype, got {ty:?}");
+    };
+    let [funds_type] = dt.type_arguments.as_slice() else {
+        invariant_violation!("Withdrawal input must have exactly one type argument");
+    };
+    TypeTag::try_from(funds_type.clone())
+        .map_err(|e| make_invariant_violation!("Withdrawal funds type is not a type tag: {e}"))
+}
+
+/// The reservation of each `Seize` withdrawal, which signing backs with the frozen address's
+/// SeizeAuth and allows only without other input withdrawals.
+fn address_balance_seizes(
+    seize_auths: &SeizeAuths,
+    withdrawals: &[T::WithdrawalInput],
+) -> Result<AddressBalanceSeizes, ExecutionError> {
+    let has_seize_withdrawals = withdrawals
+        .iter()
+        .any(|w| matches!(w.source, T::WithdrawalSource::Seize { .. }));
+    let has_other_withdrawals = withdrawals
+        .iter()
+        .any(|w| !matches!(w.source, T::WithdrawalSource::Seize { .. }));
+    assert_invariant!(
+        !(has_seize_withdrawals && has_other_withdrawals),
+        "A seizing transaction declares no other withdrawal, as checked at signing"
+    );
+    let mut seizes = AddressBalanceSeizes::new();
+    for withdrawal in withdrawals {
+        let T::WithdrawalSource::Seize { frozen_address, .. } = &withdrawal.source else {
+            continue;
+        };
+        let frozen_address = RtdAddress::from(*frozen_address);
+        let funds_type = withdrawal_funds_type(&withdrawal.ty)?;
+        let Some(coin_type) = Balance::maybe_get_balance_type_param(&funds_type) else {
+            invariant_violation!("A seize withdraws a Balance<T>, got {funds_type}");
+        };
+        assert_invariant!(
+            seize_auths
+                .get(&frozen_address)
+                .is_some_and(|t| *t == coin_type),
+            "A seize has the SeizeAuth for its address and type, as checked at signing"
+        );
+        let Ok(amount) = u128::try_from(withdrawal.amount) else {
+            invariant_violation!("A seize reservation fits in a u128");
+        };
+        let prev = seizes.insert(frozen_address, amount);
+        assert_invariant!(
+            prev.is_none(),
+            "A frozen address has one seize, as checked at signing"
+        );
+    }
+    Ok(seizes)
 }
 
 fn load_withdrawal_arg<Mode: ExecutionMode>(
@@ -1675,9 +1881,11 @@ fn load_withdrawal_arg<Mode: ExecutionMode>(
         amount,
     } = withdrawal;
     let loaded = match source {
-        T::WithdrawalSource::Direct { owner } => {
-            Value::funds_accumulator_withdrawal(*owner, *amount)
-        }
+        T::WithdrawalSource::Direct { owner }
+        | T::WithdrawalSource::Seize {
+            frozen_address: owner,
+            ..
+        } => Value::funds_accumulator_withdrawal(*owner, *amount),
         T::WithdrawalSource::Allowance { funder, id } => {
             // Leaves room for a future `SponsorAllowance` with `is_sponsor` set
             Value::allowance_withdrawal(*id, *funder, *amount, /* is_sponsor */ false)
@@ -2203,6 +2411,7 @@ pub(crate) fn finish(
     protocol_config: &ProtocolConfig,
     state_view: &dyn ExecutionState,
     gas_meter: &mut GasMeter,
+    freeze_list_reads: &mut coin_regulation::FreezeListReads<'_>,
     tx_context: &TxContext,
     by_value_shared_objects: &BTreeSet<ObjectID>,
     consensus_owner_objects: &BTreeMap<ObjectID, Owner>,
@@ -2356,7 +2565,27 @@ pub(crate) fn finish(
     let DenyListResult {
         result,
         num_non_gas_coin_owners,
-    } = state_view.check_coin_deny_list(receiving_funds_type_and_owners);
+    } = if protocol_config.enable_coin_regulation() {
+        // A coin type migrated to `rtd::coin_regulation` is regulated by the FreezeList instead of
+        // the deny list, so the deny list skips it. Its owners are still charged for, so migrating
+        // does not change gas.
+        let num_non_gas_coin_owners = receiving_funds_type_and_owners
+            .iter()
+            .filter(|(coin_type, _)| !rtd_types::gas_coin::GAS::is_gas_type(coin_type))
+            .map(|(_, owners)| owners.len() as u64)
+            .sum();
+        let unmigrated = coin_regulation::remove_migrated_coin_types(
+            state_view,
+            receiving_funds_type_and_owners,
+            freeze_list_reads,
+        )?;
+        DenyListResult {
+            num_non_gas_coin_owners,
+            ..state_view.check_coin_deny_list(unmigrated)
+        }
+    } else {
+        state_view.check_coin_deny_list(receiving_funds_type_and_owners)
+    };
     gas_meter.charge_coin_transfers(protocol_config, num_non_gas_coin_owners)?;
     result?;
 

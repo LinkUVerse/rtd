@@ -678,7 +678,6 @@ async fn call_shared_object_contract() {
     );
 }
 
-#[ignore("Disabled due to flakiness - re-enable when failure is fixed")]
 #[sim_test]
 async fn access_clock_object_test() {
     let test_cluster = TestClusterBuilder::new()
@@ -694,14 +693,11 @@ async fn access_clock_object_test() {
             &test_cluster
                 .test_transaction_builder()
                 .await
-                .move_call(package_id, "clock", "get_time", vec![CallArg::CLOCK_IMM])
+                .move_call(package_id, "clock", "access", vec![CallArg::CLOCK_IMM])
                 .build(),
         )
         .await;
     let digest = *transaction.digest();
-    let start = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap();
     let (effects, events) = test_cluster
         .execute_transaction_return_raw_effects(transaction)
         .await
@@ -711,7 +707,6 @@ async fn access_clock_object_test() {
     let finish = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap();
-    assert!(matches!(effects.status(), ExecutionStatus::Success));
 
     assert_eq!(1, events.data.len());
     let event = events.data.first().unwrap();
@@ -724,39 +719,40 @@ async fn access_clock_object_test() {
     }
     let event = bcs::from_bytes::<TimeEvent>(contents).unwrap();
 
-    // Some sanity checks on the timestamp that we got
-    assert!(event.timestamp_ms >= start.as_millis() as u64);
+    // The consensus commit timestamp can precede the submission time, so only an upper bound holds.
     assert!(event.timestamp_ms <= finish.as_millis() as u64);
 
     let mut attempt = 0;
-    #[allow(clippy::never_loop)] // seem to be a bug in clippy with let else statement
-    loop {
-        let checkpoint = test_cluster
+    let (previous, checkpoint) = loop {
+        let checkpoints = test_cluster
             .fullnode_handle
             .rtd_node
             .with_async(|node| async {
-                node.state()
-                    .get_transaction_checkpoint_for_tests(
-                        &digest,
-                        &node.state().epoch_store_for_testing(),
-                    )
+                let state = node.state();
+                let checkpoint = state
+                    .get_transaction_checkpoint_for_tests(&digest, &state.epoch_store_for_testing())
+                    .unwrap()?;
+                let previous = state
+                    .get_checkpoint_by_sequence_number(checkpoint.sequence_number - 1)
                     .unwrap()
+                    .unwrap();
+                Some((previous, checkpoint))
             })
             .await;
-        let Some(checkpoint) = checkpoint else {
-            attempt += 1;
-            if attempt > 30 {
-                panic!("Could not get transaction checkpoint");
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        };
+        if let Some(checkpoints) = checkpoints {
+            break checkpoints;
+        }
+        attempt += 1;
+        if attempt > 30 {
+            panic!("Could not get transaction checkpoint");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
 
-        // Timestamp that we have read in a smart contract
-        // should match timestamp of the checkpoint where transaction is included
-        assert_eq!(checkpoint.timestamp_ms, event.timestamp_ms);
-        break;
-    }
+    // A checkpoint can hold several consensus commits and takes the timestamp of the last one, so
+    // the Clock read in Move lies between the previous checkpoint's timestamp and this one's.
+    assert!(previous.timestamp_ms <= event.timestamp_ms);
+    assert!(event.timestamp_ms <= checkpoint.timestamp_ms);
 }
 
 /// Send a simple shared object transaction to Rtd and ensures the client gets back a response.

@@ -3,18 +3,17 @@
 
 use std::num::NonZeroUsize;
 
+use serde::Deserialize;
+use serde::Serialize;
 use rtd_indexer_alt_framework::config::ConcurrencyConfig;
+use rtd_indexer_alt_framework::config::warn_ignored_config_key;
 use rtd_indexer_alt_framework::ingestion::IngestionConfig;
 use rtd_indexer_alt_framework::pipeline;
 use rtd_indexer_alt_framework::pipeline::CommitterConfig;
 use rtd_indexer_alt_framework::pipeline::concurrent::ConcurrentConfig;
 use rtd_indexer_alt_framework::pipeline::concurrent::PrunerConfig;
 use rtd_indexer_alt_framework::pipeline::sequential::SequentialConfig;
-use serde::Deserialize;
-use serde::Serialize;
 use tracing::warn;
-
-pub use crate::handlers::hist_displays::DisplayHistoryBinding;
 
 /// Trait for merging configuration structs together.
 pub trait Merge: Sized {
@@ -72,6 +71,9 @@ pub struct SequentialLayer {
     pub committer: Option<CommitterLayer>,
     pub ingestion: Option<PipelineIngestionLayer>,
     pub fanout: Option<ConcurrencyConfig>,
+    /// Deprecated and ignored: batch size is controlled by the committer's `min-batch-rows` and
+    /// `max-batch-delay-ms`.
+    pub min_eager_rows: Option<usize>,
     pub max_pending_rows: Option<usize>,
     pub max_batch_checkpoints: Option<usize>,
     pub processor_channel_size: Option<usize>,
@@ -85,6 +87,9 @@ pub struct ConcurrentLayer {
     pub ingestion: Option<PipelineIngestionLayer>,
     pub pruner: Option<PrunerLayer>,
     pub fanout: Option<ConcurrencyConfig>,
+    /// Deprecated and ignored: batch size is controlled by the committer's `min-batch-rows` and
+    /// `max-batch-delay-ms`.
+    pub min_eager_rows: Option<usize>,
     pub max_pending_rows: Option<usize>,
     pub max_watermark_updates: Option<usize>,
     pub processor_channel_size: Option<usize>,
@@ -102,8 +107,19 @@ pub struct PipelineIngestionLayer {
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CommitterLayer {
     pub write_concurrency: Option<usize>,
-    pub collect_interval_ms: Option<u64>,
     pub watermark_interval_ms: Option<u64>,
+
+    /// Minimum number of pending rows the collector waits for before cutting a batch. `0` cuts a
+    /// batch as soon as the committer has room for it.
+    pub min_batch_rows: Option<usize>,
+
+    /// Longest time, in milliseconds, the oldest pending row waits for `min-batch-rows` to
+    /// accumulate before a batch is cut anyway.
+    pub max_batch_delay_ms: Option<u64>,
+
+    /// Deprecated and ignored: batches are cut as soon as the committer has room; see
+    /// `min-batch-rows` and `max-batch-delay-ms`.
+    pub collect_interval_ms: Option<u64>,
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]
@@ -121,7 +137,6 @@ pub struct PrunerLayer {
 pub struct PipelineLayer {
     // Sequential pipelines
     pub sum_displays: Option<SequentialLayer>,
-    pub hist_displays: Option<DisplayHistoryLayer>,
 
     // All concurrent pipelines
     pub cp_bloom_blocks: Option<ConcurrentLayer>,
@@ -145,14 +160,6 @@ pub struct PipelineLayer {
     pub tx_calls: Option<ConcurrentLayer>,
     pub tx_digests: Option<ConcurrentLayer>,
     pub tx_kinds: Option<ConcurrentLayer>,
-}
-
-/// History is opt-in and needs an explicit, immutable certified-source binding.
-#[derive(Clone, Default, Debug, Deserialize, Serialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-pub struct DisplayHistoryLayer {
-    pub binding: Option<DisplayHistoryBinding>,
-    pub sequential: SequentialLayer,
 }
 
 impl IndexerConfig {
@@ -181,9 +188,9 @@ impl IndexerConfig {
                     ..Default::default()
                 },
                 committer: CommitterLayer {
-                    collect_interval_ms: Some(50),
                     watermark_interval_ms: Some(50),
                     write_concurrency: Some(1),
+                    ..Default::default()
                 },
                 pruner: PrunerLayer {
                     interval_ms: Some(50),
@@ -228,6 +235,10 @@ impl IngestionLayer {
 
 impl SequentialLayer {
     pub fn finish(self, base: SequentialConfig) -> anyhow::Result<SequentialConfig> {
+        if self.min_eager_rows.is_some() {
+            warn_ignored_config_key("min-eager-rows");
+        }
+
         Ok(SequentialConfig {
             committer: if let Some(committer) = self.committer {
                 committer.finish(base.committer)?
@@ -252,6 +263,10 @@ impl ConcurrentLayer {
     /// Unlike other parameters, `pruner` will appear in the finished configuration only if they
     /// appear in the layer *and* in the base.
     pub fn finish(self, base: ConcurrentConfig) -> anyhow::Result<ConcurrentConfig> {
+        if self.min_eager_rows.is_some() {
+            warn_ignored_config_key("min-eager-rows");
+        }
+
         Ok(ConcurrentConfig {
             committer: if let Some(committer) = self.committer {
                 committer.finish(base.committer)?
@@ -289,16 +304,18 @@ impl PipelineIngestionLayer {
 
 impl CommitterLayer {
     pub fn finish(self, base: CommitterConfig) -> anyhow::Result<CommitterConfig> {
+        if self.collect_interval_ms.is_some() {
+            warn_ignored_config_key("collect-interval-ms");
+        }
+
         Ok(CommitterConfig {
             write_concurrency: self.write_concurrency.unwrap_or(base.write_concurrency),
-            min_batch_rows: base.min_batch_rows,
-            max_batch_delay_ms: self
-                .collect_interval_ms
-                .unwrap_or(base.max_batch_delay_ms),
             watermark_interval_ms: self
                 .watermark_interval_ms
                 .unwrap_or(base.watermark_interval_ms),
             watermark_interval_jitter_ms: 0,
+            min_batch_rows: self.min_batch_rows.unwrap_or(base.min_batch_rows),
+            max_batch_delay_ms: self.max_batch_delay_ms.unwrap_or(base.max_batch_delay_ms),
         })
     }
 }
@@ -324,7 +341,6 @@ impl PipelineLayer {
             cp_bloom_blocks: Some(Default::default()),
             cp_digests: Some(Default::default()),
             sum_displays: Some(Default::default()),
-            hist_displays: None,
             cp_sequence_numbers: Some(Default::default()),
             ev_emit_mod: Some(Default::default()),
             ev_struct_inst: Some(Default::default()),
@@ -387,6 +403,7 @@ impl Merge for SequentialLayer {
             committer: self.committer.merge(other.committer)?,
             ingestion: self.ingestion.merge(other.ingestion)?,
             fanout: other.fanout.or(self.fanout),
+            min_eager_rows: other.min_eager_rows.or(self.min_eager_rows),
             max_pending_rows: other.max_pending_rows.or(self.max_pending_rows),
             max_batch_checkpoints: other.max_batch_checkpoints.or(self.max_batch_checkpoints),
             processor_channel_size: other.processor_channel_size.or(self.processor_channel_size),
@@ -402,6 +419,7 @@ impl Merge for ConcurrentLayer {
             ingestion: self.ingestion.merge(other.ingestion)?,
             pruner: self.pruner.merge(other.pruner)?,
             fanout: other.fanout.or(self.fanout),
+            min_eager_rows: other.min_eager_rows.or(self.min_eager_rows),
             max_pending_rows: other.max_pending_rows.or(self.max_pending_rows),
             max_watermark_updates: other.max_watermark_updates.or(self.max_watermark_updates),
             processor_channel_size: other.processor_channel_size.or(self.processor_channel_size),
@@ -425,8 +443,10 @@ impl Merge for CommitterLayer {
     fn merge(self, other: CommitterLayer) -> anyhow::Result<CommitterLayer> {
         Ok(CommitterLayer {
             write_concurrency: other.write_concurrency.or(self.write_concurrency),
-            collect_interval_ms: other.collect_interval_ms.or(self.collect_interval_ms),
             watermark_interval_ms: other.watermark_interval_ms.or(self.watermark_interval_ms),
+            min_batch_rows: other.min_batch_rows.or(self.min_batch_rows),
+            max_batch_delay_ms: other.max_batch_delay_ms.or(self.max_batch_delay_ms),
+            collect_interval_ms: other.collect_interval_ms.or(self.collect_interval_ms),
         })
     }
 }
@@ -449,18 +469,6 @@ impl Merge for PrunerLayer {
     }
 }
 
-impl Merge for DisplayHistoryLayer {
-    fn merge(self, other: Self) -> anyhow::Result<Self> {
-        if let (Some(a), Some(b)) = (&self.binding, &other.binding) {
-            anyhow::ensure!(a == b, "Cannot merge different Display history bindings");
-        }
-        Ok(Self {
-            binding: other.binding.or(self.binding),
-            sequential: self.sequential.merge(other.sequential)?,
-        })
-    }
-}
-
 impl Merge for PipelineLayer {
     fn merge(self, other: PipelineLayer) -> anyhow::Result<PipelineLayer> {
         Ok(PipelineLayer {
@@ -468,7 +476,6 @@ impl Merge for PipelineLayer {
             cp_bloom_blocks: self.cp_bloom_blocks.merge(other.cp_bloom_blocks)?,
             cp_digests: self.cp_digests.merge(other.cp_digests)?,
             sum_displays: self.sum_displays.merge(other.sum_displays)?,
-            hist_displays: self.hist_displays.merge(other.hist_displays)?,
             cp_sequence_numbers: self.cp_sequence_numbers.merge(other.cp_sequence_numbers)?,
             ev_emit_mod: self.ev_emit_mod.merge(other.ev_emit_mod)?,
             ev_struct_inst: self.ev_struct_inst.merge(other.ev_struct_inst)?,
@@ -524,6 +531,7 @@ impl From<SequentialConfig> for SequentialLayer {
             committer: Some(config.committer.into()),
             ingestion: Some(config.ingestion.into()),
             fanout: config.fanout,
+            min_eager_rows: None,
             max_pending_rows: config.max_pending_rows,
             max_batch_checkpoints: config.max_batch_checkpoints,
             processor_channel_size: config.processor_channel_size,
@@ -539,6 +547,7 @@ impl From<ConcurrentConfig> for ConcurrentLayer {
             ingestion: Some(config.ingestion.into()),
             pruner: config.pruner.map(Into::into),
             fanout: config.fanout,
+            min_eager_rows: None,
             max_pending_rows: config.max_pending_rows,
             max_watermark_updates: config.max_watermark_updates,
             processor_channel_size: config.processor_channel_size,
@@ -560,8 +569,10 @@ impl From<CommitterConfig> for CommitterLayer {
     fn from(config: CommitterConfig) -> Self {
         Self {
             write_concurrency: Some(config.write_concurrency),
-            collect_interval_ms: Some(config.max_batch_delay_ms),
             watermark_interval_ms: Some(config.watermark_interval_ms),
+            min_batch_rows: Some(config.min_batch_rows),
+            max_batch_delay_ms: Some(config.max_batch_delay_ms),
+            collect_interval_ms: None,
         }
     }
 }
@@ -599,16 +610,17 @@ mod tests {
             sum_displays: Some(SequentialLayer {
                 committer: Some(CommitterLayer {
                     write_concurrency: Some(10),
-                    collect_interval_ms: Some(1000),
-                    watermark_interval_ms: None,
+                    min_batch_rows: Some(1000),
+                    ..Default::default()
                 }),
+                max_pending_rows: Some(100),
                 ..Default::default()
             }),
             ev_emit_mod: Some(ConcurrentLayer {
                 committer: Some(CommitterLayer {
                     write_concurrency: Some(5),
-                    collect_interval_ms: Some(500),
-                    watermark_interval_ms: None,
+                    min_batch_rows: Some(500),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -619,9 +631,10 @@ mod tests {
             sum_displays: Some(SequentialLayer {
                 committer: Some(CommitterLayer {
                     write_concurrency: Some(5),
-                    collect_interval_ms: None,
                     watermark_interval_ms: Some(500),
+                    ..Default::default()
                 }),
+                max_pending_rows: Some(200),
                 ..Default::default()
             }),
             ev_emit_mod: None,
@@ -637,16 +650,17 @@ mod tests {
                 sum_displays: Some(SequentialLayer {
                     committer: Some(CommitterLayer {
                         write_concurrency: Some(5),
-                        collect_interval_ms: Some(1000),
+                        min_batch_rows: Some(1000),
                         watermark_interval_ms: Some(500),
                         ..
                     }),
+                    max_pending_rows: Some(200),
                     ..
                 }),
                 ev_emit_mod: Some(ConcurrentLayer {
                     committer: Some(CommitterLayer {
                         write_concurrency: Some(5),
-                        collect_interval_ms: Some(500),
+                        min_batch_rows: Some(500),
                         watermark_interval_ms: None,
                         ..
                     }),
@@ -663,16 +677,17 @@ mod tests {
                 sum_displays: Some(SequentialLayer {
                     committer: Some(CommitterLayer {
                         write_concurrency: Some(10),
-                        collect_interval_ms: Some(1000),
+                        min_batch_rows: Some(1000),
                         watermark_interval_ms: Some(500),
                         ..
                     }),
+                    max_pending_rows: Some(100),
                     ..
                 }),
                 ev_emit_mod: Some(ConcurrentLayer {
                     committer: Some(CommitterLayer {
                         write_concurrency: Some(5),
-                        collect_interval_ms: Some(500),
+                        min_batch_rows: Some(500),
                         watermark_interval_ms: None,
                         ..
                     }),
@@ -739,7 +754,7 @@ mod tests {
         let base = ConcurrentConfig {
             committer: CommitterConfig {
                 write_concurrency: 5,
-                collect_interval_ms: 50,
+                max_batch_delay_ms: 50,
                 watermark_interval_ms: 500,
                 ..Default::default()
             },
@@ -752,7 +767,7 @@ mod tests {
             ConcurrentConfig {
                 committer: CommitterConfig {
                     write_concurrency: 5,
-                    collect_interval_ms: 50,
+                    max_batch_delay_ms: 50,
                     watermark_interval_ms: 500,
                     ..
                 },
@@ -773,7 +788,7 @@ mod tests {
         let base = ConcurrentConfig {
             committer: CommitterConfig {
                 write_concurrency: 5,
-                collect_interval_ms: 50,
+                max_batch_delay_ms: 50,
                 watermark_interval_ms: 500,
                 ..Default::default()
             },
@@ -786,7 +801,7 @@ mod tests {
             ConcurrentConfig {
                 committer: CommitterConfig {
                     write_concurrency: 5,
-                    collect_interval_ms: 50,
+                    max_batch_delay_ms: 50,
                     watermark_interval_ms: 500,
                     ..
                 },
@@ -810,7 +825,7 @@ mod tests {
         let base = ConcurrentConfig {
             committer: CommitterConfig {
                 write_concurrency: 5,
-                collect_interval_ms: 50,
+                max_batch_delay_ms: 50,
                 watermark_interval_ms: 500,
                 ..Default::default()
             },
@@ -829,7 +844,7 @@ mod tests {
             ConcurrentConfig {
                 committer: CommitterConfig {
                     write_concurrency: 5,
-                    collect_interval_ms: 50,
+                    max_batch_delay_ms: 50,
                     watermark_interval_ms: 500,
                     ..
                 },
@@ -873,51 +888,31 @@ mod tests {
         assert_eq!(config.ingestion.checkpoint_buffer_size, Some(5000));
     }
 
-    #[tokio::test]
-    async fn hist_displays_binding_round_trip_and_unknown_fields_rejected() {
-        let input = r#"
-            [pipeline.hist_displays.binding]
-            expected-genesis-digest = "reviewed-H0"
-            source-id = "certified-source"
-            generation = "preserved-generation"
-            [pipeline.hist_displays.sequential]
-            max-batch-checkpoints = 100
-        "#;
-        let config: IndexerConfig = toml::from_str(input).unwrap();
-        let round_trip: IndexerConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-        let layer = round_trip.pipeline.hist_displays.unwrap();
-        assert_eq!(layer.binding.unwrap().source_id, "certified-source");
-        assert_eq!(layer.sequential.max_batch_checkpoints, Some(100));
-        assert!(
-            toml::from_str::<IndexerConfig>(&input.replace("source-id", "unknown-source-id"))
-                .is_err()
-        );
-    }
+    #[test]
+    fn deprecated_batching_keys_parse_and_are_ignored() {
+        let config: IndexerConfig = toml::from_str(
+            r#"
+            [committer]
+            collect-interval-ms = 500
 
-    #[tokio::test]
-    async fn hist_displays_merge_cannot_silently_change_history_scope() {
-        let layer = DisplayHistoryLayer {
-            binding: Some(DisplayHistoryBinding {
-                expected_genesis_digest: "reviewed-H0".into(),
-                source_id: "certified-source".into(),
-                generation: "preserved-generation".into(),
-            }),
-            ..Default::default()
-        };
-        let mut other = layer.clone();
-        other.binding.as_mut().unwrap().generation = "another-generation".into();
-        assert!(layer.clone().merge(other).is_err());
-        let merged = layer
-            .clone()
-            .merge(DisplayHistoryLayer {
-                sequential: SequentialLayer {
-                    max_batch_checkpoints: Some(50),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(merged.binding, layer.binding);
-        assert_eq!(merged.sequential.max_batch_checkpoints, Some(50));
+            [pipeline.ev_emit_mod]
+            min-eager-rows = 100
+            "#,
+        )
+        .expect("deprecated batching keys must deserialize without error");
+
+        assert_eq!(config.committer.collect_interval_ms, Some(500));
+        let ev_emit_mod = config.pipeline.ev_emit_mod.expect("ev_emit_mod layer");
+        assert_eq!(ev_emit_mod.min_eager_rows, Some(100));
+
+        let committer = config.committer.finish(CommitterConfig::default()).unwrap();
+        assert_eq!(
+            committer.min_batch_rows,
+            CommitterConfig::default().min_batch_rows
+        );
+        assert_eq!(
+            committer.max_batch_delay_ms,
+            CommitterConfig::default().max_batch_delay_ms
+        );
     }
 }

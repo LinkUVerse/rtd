@@ -3,9 +3,12 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use bytes::Bytes;
 use object_store::Error as ObjectStoreError;
 use object_store::ObjectStoreExt as _;
+use object_store::PutMode;
+use object_store::PutPayload;
 use object_store::path::Path as ObjectPath;
 use rtd_indexer_alt_framework::pipeline::Processor;
 use rtd_indexer_alt_framework::pipeline::concurrent::BatchStatus;
@@ -64,41 +67,45 @@ impl Handler for EpochsPipeline {
         };
 
         let checkpoint_num = epoch_checkpoint.checkpoint_number;
-        let marker_path = ObjectPath::from(format!("_metadata/epochs/{checkpoint_num:020}.json"));
-        let epochs_path = ObjectPath::from("epochs.json");
+
+        let path = ObjectPath::from("epochs.json");
         let store = conn.object_store();
 
-        let mut changed = false;
-        let mut epochs: Vec<u64> = match store.get(&epochs_path).await {
+        let (mut epochs, e_tag, version, file_exists) = match store.get(&path).await {
             Ok(result) => {
+                let e_tag = result.meta.e_tag.clone();
+                let version = result.meta.version.clone();
                 let bytes = result.bytes().await?;
-                serde_json::from_slice(&bytes).map_err(|error| {
-                    anyhow::anyhow!("invalid epochs.json in checkpoint store: {error}")
-                })?
+                let epochs: Vec<u64> =
+                    serde_json::from_slice(&bytes).context("Failed to parse epochs.json")?;
+                (epochs, e_tag, version, true)
             }
-            Err(ObjectStoreError::NotFound { .. }) => Vec::new(),
-            Err(error) => return Err(error.into()),
+            Err(ObjectStoreError::NotFound { .. }) => (Vec::new(), None, None, false),
+            Err(e) => return Err(e.into()),
         };
+
         match epochs.binary_search(&checkpoint_num) {
-            Ok(_) => {}
-            Err(position) => {
-                epochs.insert(position, checkpoint_num);
-                let body = serde_json::to_vec(&epochs)?;
-                store.put(&epochs_path, Bytes::from(body).into()).await?;
-                changed = true;
-            }
+            Ok(_) => return Ok(0),
+            Err(pos) => epochs.insert(pos, checkpoint_num),
         }
 
-        match store.head(&marker_path).await {
-            Ok(_) => {}
-            Err(ObjectStoreError::NotFound { .. }) => {
-                let body = format!("{{\"checkpoint\":{checkpoint_num}}}");
-                store.put(&marker_path, Bytes::from(body).into()).await?;
-                changed = true;
-            }
-            Err(error) => return Err(error.into()),
+        let json_bytes = serde_json::to_vec(&epochs)?;
+        let payload: PutPayload = Bytes::from(json_bytes).into();
+
+        if file_exists {
+            store
+                .put_opts(
+                    &path,
+                    payload,
+                    PutMode::Update(object_store::UpdateVersion { e_tag, version }).into(),
+                )
+                .await?;
+        } else {
+            store
+                .put_opts(&path, payload, PutMode::Create.into())
+                .await?;
         }
 
-        Ok(usize::from(changed))
+        Ok(1)
     }
 }

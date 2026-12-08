@@ -19,7 +19,7 @@ diverse, inclusive, and healthy community.
 
 ## More information
 
-See the central [Rtd Code of Conduct](docs/content/references/contribute/code-of-conduct.mdx) for
+See the central [Rtd Code of Conduct](https://docs.rtd.io/references/contribute/code-of-conduct) for
 full details.
 
 Our Code of Conduct is adapted from the

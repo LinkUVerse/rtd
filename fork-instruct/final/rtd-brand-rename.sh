@@ -676,7 +676,10 @@ phase_12_fix_special() {
     if [ "$DRY_RUN" = false ]; then
         python3 "$SCRIPT_DIR/brand-rename-paths.py" "$PROJECT_ROOT"
         python3 "$SCRIPT_DIR/brand-fix-protocol-literals.py" "$PROJECT_ROOT"
-        python3 "$SCRIPT_DIR/brand-fix-move-decompiler-bytecode.py" "$PROJECT_ROOT"
+        # Bytecode regeneration needs a compiling workspace, which a mid-migration tree is not.
+        # Report it instead of aborting the remaining phases.
+        python3 "$SCRIPT_DIR/brand-fix-move-decompiler-bytecode.py" "$PROJECT_ROOT" || \
+            log_warn "move-decompiler 字节码修复跳过（工作区尚未编译通过）"
         python3 "$SCRIPT_DIR/vendor-rtd-http.py" "$PROJECT_ROOT"
     fi
 

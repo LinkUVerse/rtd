@@ -31,3 +31,6 @@ rustflags = ["-C", "force-frame-pointers=yes", "-C", "force-unwind-tables=yes", 
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "link-args=/STACK:8388608"] # increase stack size to 8MB for Windows to avoid stack overflow in main thread
 
+
+[net]
+git-fetch-with-cli = true

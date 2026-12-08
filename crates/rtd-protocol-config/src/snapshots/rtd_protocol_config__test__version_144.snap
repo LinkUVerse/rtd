@@ -179,10 +179,10 @@ feature_flags:
   validator_metadata_verify_v2: true
   defer_owned_object_double_spend: true
   allowed_proposers: true
+  staggered_submission_signal: true
   randomize_checkpoint_tx_limit_in_tests: true
   gasless_transaction_drop_safety: true
   merge_randomness_into_checkpoint: true
-  periodic_checkpoint_commit_drains: true
   use_coin_party_owner: true
   enable_gasless: true
   gasless_verify_remaining_balance: true
@@ -284,6 +284,7 @@ max_meter_ticks_per_module: 16000000
 max_meter_ticks_per_package: 16000000
 object_runtime_max_num_cached_objects: 1000
 object_runtime_max_num_cached_objects_system_tx: 16000
+object_runtime_max_loaded_child_value_size: 5000000
 object_runtime_max_num_store_entries: 1000
 object_runtime_max_num_store_entries_system_tx: 16000
 base_tx_cost_fixed: 1000
@@ -494,6 +495,7 @@ nitro_attestation_verify_base_cost: 2481600
 nitro_attestation_verify_cost_per_cert: 2618450
 layout_node_cost: 16
 layout_node_cost_large_layout_threshold: 64
+bcs_per_input_abstract_unit_cost: 20
 bcs_per_byte_serialized_cost: 2
 bcs_legacy_min_output_size_cost: 1
 bcs_failure_cost: 52
@@ -528,6 +530,7 @@ vector_keep_range_base_cost: 52
 vector_keep_range_per_dropped_elem_cost: 1
 vector_keep_range_per_moved_elem_cost: 8
 vector_copy_range_base_cost: 52
+vector_copy_range_per_abstract_memory_unit_cost: 1
 vector_replace_range_base_cost: 52
 vector_replace_range_per_elem_cost: 8
 debug_print_base_cost: 52
@@ -560,8 +563,9 @@ consensus_gc_depth: 60
 gas_budget_based_txn_cost_cap_factor: 400000
 gas_budget_based_txn_cost_absolute_cap_commit_count: 50
 sip_45_consensus_amplification_threshold: 5
-staggered_submission_signal_window_commits: 300
+staggered_submission_signal_window_commits: 600
 staggered_submission_signal_min_excess_copies_per_commit: 2
+staggered_submission_signal_min_consensus_user_transactions_per_commit: 1000
 staggered_submission_signal_exit_dwell_commits: 6000
 staggered_submission_signal_band1_enter_ratio_bps: 1000
 staggered_submission_signal_band1_exit_ratio_bps: 500

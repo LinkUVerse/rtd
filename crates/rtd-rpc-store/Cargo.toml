@@ -25,7 +25,6 @@ serde.workspace = true
 rtd-consistent-store.workspace = true
 rtd-futures.workspace = true
 rtd-indexer-alt-framework = { workspace = true, default-features = false }
-rtd-package-resolver.workspace = true
 rtd-inverted-index.workspace = true
 rtd-types.workspace = true
 tokio = { workspace = true, features = ["time", "rt"] }
@@ -34,5 +33,7 @@ typed-store-error.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+# Builds a synthetic package for the package_versions processor tests.
+move-binary-format.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

@@ -7,10 +7,11 @@ use futures::stream::Stream;
 use futures::stream::TryStreamExt;
 use prost_types::FieldMask;
 use prost_types::value::Kind as ProtoValueKind;
+use std::time::Duration;
 use rtd_rpc::field::FieldMaskUtil;
 use rtd_rpc::proto::TryFromProtoError;
 use rtd_rpc::proto::rtd::rpc::v2::{self as proto, GetServiceInfoRequest};
-use rtd_types::base_types::{ObjectID, RtdAddress, SequenceNumber};
+use rtd_types::base_types::{ObjectID, SequenceNumber, RtdAddress};
 use rtd_types::digests::ChainIdentifier;
 use rtd_types::digests::TransactionDigest;
 use rtd_types::effects::{TransactionEffects, TransactionEvents};
@@ -20,11 +21,11 @@ use rtd_types::object::Object;
 use rtd_types::signature::GenericSignature;
 use rtd_types::transaction::Transaction;
 use rtd_types::transaction::TransactionData;
-use std::time::Duration;
 use tap::Pipe;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 
+use rtd_protocol_config::ProtocolVersion;
 pub use rtd_rpc::client::HeadersInterceptor;
 pub use rtd_rpc::client::ResponseExt;
 
@@ -45,10 +46,19 @@ impl Client {
         T: TryInto<http::Uri>,
         T::Error: Into<BoxError>,
     {
-        rtd_rpc::Client::new(uri).map(Self)
+        rtd_rpc::Client::new(uri)
+            .map(Self)
+            .map(|client| client.with_headers(HeadersInterceptor::new()))
     }
 
-    pub fn with_headers(self, headers: HeadersInterceptor) -> Self {
+    /// Sets the headers sent with every request. `x-rtd-client-protocol-version` is always
+    /// included, since this client can decode everything up to this binary's max protocol version.
+    pub fn with_headers(self, mut headers: HeadersInterceptor) -> Self {
+        headers
+            .headers_mut()
+            .entry(crate::X_RTD_CLIENT_PROTOCOL_VERSION)
+            .expect("valid header name")
+            .or_insert(ProtocolVersion::MAX_ALLOWED.as_u64().into());
         Self(self.0.with_headers(headers))
     }
 
@@ -559,7 +569,7 @@ impl Client {
             .await?
             .into_inner();
 
-        Ok(response.epoch_mut().system_state.take().unwrap_or_default())
+        Ok(Box::new(response.epoch_mut().system_state.take().unwrap_or_default()))
     }
 
     pub async fn get_system_state_summary(

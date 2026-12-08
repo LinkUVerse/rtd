@@ -334,7 +334,7 @@ impl Operations {
             .metadata
             .ok_or_else(|| Error::MissingInput("Stake metadata".to_string()))?;
 
-        // Total issued RTD is less than u64, safe to cast.
+        // Total issued SUi is less than u64, safe to cast.
         let amount = if let Some(amount) = op.amount {
             if amount.value.is_positive() {
                 return Err(Error::MalformedOperationError(
@@ -2583,7 +2583,7 @@ mod tests {
     /// `PaymentCurrency::NonRtd(c)` must label every payment leg as PayCoin
     /// carrying exactly `c`, and never PayRtd.
     #[test]
-    fn test_parse_nonrtd_emits_pay_coin() -> Result<(), anyhow::Error> {
+    fn test_parse_nonsui_emits_pay_coin() -> Result<(), anyhow::Error> {
         use crate::types::CurrencyMetadata;
 
         let usdc = Currency {

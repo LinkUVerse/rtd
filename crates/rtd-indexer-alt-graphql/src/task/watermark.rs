@@ -23,6 +23,7 @@ use rtd_indexer_alt_reader::consistent_reader::proto::AvailableRangeResponse;
 use rtd_indexer_alt_reader::consistent_reader::proto::CHECKPOINT_HEIGHT_METADATA;
 use rtd_indexer_alt_reader::consistent_reader::proto::LOWEST_AVAILABLE_CHECKPOINT_METADATA;
 use rtd_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
+use rtd_indexer_alt_reader::monotonic_read::CheckpointFloor;
 use rtd_indexer_alt_reader::pg_reader::PgReader;
 use rtd_sql_macro::query;
 use tokio::sync::RwLock;
@@ -35,16 +36,15 @@ use tracing::warn;
 use crate::config::WatermarkConfig;
 use crate::metrics::RpcMetrics;
 
+/// Watermark pipeline key for the ledger gRPC backend that `KvLoader` and the package resolver read
+/// (see `watermark_from_ledger_grpc`). The streamed transaction, object, and package stores evict
+/// against its progress.
+pub(crate) const LEDGER_GRPC_PIPELINE: &str = "ledger_grpc";
+
 /// Background task responsible for tracking per-pipeline upper- and lower-bounds.
 ///
 /// Each request takes a snapshot of these bounds when it starts and makes sure all queries to the
 /// store are consistent with data from this snapshot.
-pub(crate) const KV_PACKAGES_PIPELINE: &str = "kv_packages";
-
-/// Watermark pipeline key for the ledger gRPC backend that `KvLoader` reads (see
-/// `watermark_from_ledger_grpc`). The streamed transaction store evicts against its progress.
-pub(crate) const LEDGER_GRPC_PIPELINE: &str = "ledger_grpc";
-
 pub(crate) struct WatermarkTask {
     /// Thread-safe watermark that avoids writer starvation. The outer `Arc` is used to share the
     /// watermarks between the schema and this task. The inner `Arc` is used to allow the task to
@@ -69,6 +69,12 @@ pub(crate) struct WatermarkTask {
 
     /// Pipelines that we want to check the watermark for.
     pg_pipelines: Vec<String>,
+
+    /// Raised to the `ledger_grpc` high watermark on every update, before it is published. The
+    /// ledger gRPC readers stamp it on their requests, so a load-balanced replica never answers
+    /// from a view older than one this task has already published. That includes this task's own
+    /// poll, so the `ledger_grpc` watermark never moves backwards either.
+    ledger_grpc_floor: CheckpointFloor,
 
     /// Access to metrics to report watermark updates.
     metrics: Arc<RpcMetrics>,
@@ -139,6 +145,7 @@ impl WatermarkTask {
         pg_reader: PgReader,
         ledger_grpc_reader: Option<LedgerGrpcReader>,
         consistent_reader: ConsistentReader,
+        ledger_grpc_floor: CheckpointFloor,
         metrics: Arc<RpcMetrics>,
     ) -> Self {
         let WatermarkConfig {
@@ -154,6 +161,7 @@ impl WatermarkTask {
             consistent_reader,
             interval: watermark_polling_interval,
             pg_pipelines,
+            ledger_grpc_floor,
             metrics,
         }
     }
@@ -180,6 +188,7 @@ impl WatermarkTask {
                 consistent_reader,
                 interval,
                 pg_pipelines,
+                ledger_grpc_floor,
                 metrics,
             } = self;
 
@@ -238,6 +247,13 @@ impl WatermarkTask {
                     "Watermark updated"
                 );
 
+                // Raise the floor before publishing, so anything that acts on these watermarks
+                // (request scopes, streamed cache eviction, subscription waits) sends ledger
+                // requests that ask for at least this view.
+                if let Some(ledger_grpc) = w.per_pipeline.get(LEDGER_GRPC_PIPELINE) {
+                    ledger_grpc_floor.raise(ledger_grpc.hi.checkpoint());
+                }
+
                 let w = Arc::new(w);
                 // TODO: `WatermarksLock` is effectively a broadcast channel here — redundant
                 // with `watermarks_tx`. Follow-up to unify on `watch::Receiver<Arc<Watermarks>>`
@@ -250,48 +266,6 @@ impl WatermarkTask {
 }
 
 impl Watermarks {
-    /// Build a request-local upper bound from the exact admitted checkpoint.
-    /// Never edit the shared poller's state or invent historical transaction totals.
-    pub(crate) fn admitted(
-        &self,
-        checkpoint: u64,
-        epoch: u64,
-        transaction: u64,
-        timestamp_ms: u64,
-    ) -> anyhow::Result<Self> {
-        anyhow::ensure!(self.initialized(), "watermarks are not initialized");
-        anyhow::ensure!(
-            checkpoint <= self.high_watermark().checkpoint(),
-            "admission is ahead of indexed data"
-        );
-        let bound = Watermark {
-            checkpoint: checkpoint.try_into()?,
-            epoch: epoch.try_into()?,
-            transaction: transaction.try_into()?,
-        };
-        let timestamp: i64 = timestamp_ms.try_into()?;
-        anyhow::ensure!(
-            bound.epoch <= self.global_hi.epoch
-                && bound.transaction <= self.global_hi.transaction
-                && timestamp <= self.timestamp_ms_hi_inclusive,
-            "admitted summary exceeds current metadata"
-        );
-        let mut result = self.clone();
-        for pipeline in result.per_pipeline.values_mut() {
-            anyhow::ensure!(
-                pipeline.lo.checkpoint <= bound.checkpoint
-                    && pipeline.lo.transaction <= bound.transaction
-                    && pipeline.lo.epoch <= bound.epoch,
-                "admitted checkpoint has been pruned"
-            );
-            pipeline.hi = bound.clone();
-            pipeline.timestamp_ms_hi_inclusive = timestamp;
-        }
-        result.global_hi = bound;
-        result.timestamp_ms_hi_inclusive = timestamp;
-        Ok(result)
-    }
-
     /// The high watermark across all pipelines. Returned as an inclusive checkpoint number,
     /// inclusive epoch number and an exclusive transaction sequence number.
     pub(crate) fn high_watermark(&self) -> &Watermark {
@@ -563,7 +537,6 @@ async fn watermark_from_consistent(
             total_transactions: Some(total_transactions),
             max_timestamp_ms: Some(max_timestamp_ms),
             stride: _,
-            chain_id: _,
         }) => Ok(Some(WatermarkRow {
             pipeline: "consistent".to_owned(),
             epoch_hi_inclusive: max_epoch as i64,
@@ -600,75 +573,5 @@ async fn watermark_from_consistent(
         Err(e) => Err(anyhow!(e).context(format!(
             "Failed to get consistent store watermarks at checkpoint {checkpoint}"
         ))),
-    }
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::Watermarks;
-
-    fn fixture() -> Watermarks {
-        let mut watermarks = Watermarks::for_test(&[("first", 10), ("second", 12)]);
-        watermarks.global_hi.checkpoint = 10;
-        watermarks.global_hi.epoch = 8;
-        watermarks.global_hi.transaction = 100;
-        watermarks.timestamp_ms_hi_inclusive = 1000;
-        for pipeline in watermarks.per_pipeline.values_mut() {
-            pipeline.hi.epoch = 8;
-            pipeline.hi.transaction = 100;
-            pipeline.timestamp_ms_hi_inclusive = 1000;
-        }
-        watermarks
-    }
-
-    #[tokio::test]
-    async fn request_copy_binds_all_upper_metadata_without_mutating_shared_state() {
-        let original = fixture();
-        let bounded = original.admitted(5, 4, 50, 500).unwrap();
-        assert_eq!(original.high_watermark().checkpoint(), 10);
-        assert_eq!(original.high_watermark().transaction(), 100);
-        assert_eq!(bounded.high_watermark().checkpoint(), 5);
-        assert_eq!(bounded.high_watermark().transaction(), 50);
-        assert_eq!(bounded.global_hi.epoch, 4);
-        assert_eq!(bounded.timestamp_hi_ms(), 500);
-        for pipeline in bounded.per_pipeline.values() {
-            assert_eq!(pipeline.hi.checkpoint, 5);
-            assert_eq!(pipeline.hi.transaction, 50);
-            assert_eq!(pipeline.hi.epoch, 4);
-            assert_eq!(pipeline.timestamp_ms_hi_inclusive, 500);
-            assert_eq!(pipeline.lo.checkpoint, 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn uninitialized_admission_is_rejected() {
-        assert!(Watermarks::default().admitted(0, 0, 0, 0).is_err());
-    }
-
-    #[tokio::test]
-    async fn malformed_or_ahead_summary_is_rejected() {
-        let current = fixture();
-        for fields in [
-            (11, 4, 50, 500),
-            (5, 9, 50, 500),
-            (5, 4, 101, 500),
-            (5, 4, 50, 1001),
-            (5, u64::MAX, 50, 500),
-            (5, 4, u64::MAX, 500),
-            (5, 4, 50, u64::MAX),
-        ] {
-            assert!(
-                current
-                    .admitted(fields.0, fields.1, fields.2, fields.3)
-                    .is_err()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn pruned_admission_is_rejected() {
-        let mut current = fixture();
-        current.per_pipeline.get_mut("first").unwrap().lo.checkpoint = 6;
-        assert!(current.admitted(5, 4, 50, 500).is_err());
     }
 }

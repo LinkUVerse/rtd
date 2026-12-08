@@ -189,6 +189,10 @@ pub use crate::checkpoints::checkpoint_executor::utils::{
     CheckpointTimeoutConfig, init_checkpoint_timeout_config,
 };
 
+use rtd_types::coin_regulation::{
+    coin_type_name, get_latest_coin_type_state, has_latest_coin_type_state,
+    is_latest_address_frozen, parse_seize_auth, seized_coin_address, sender_seize_auths,
+};
 #[cfg(msim)]
 use rtd_types::committee::CommitteeTrait;
 use rtd_types::deny_list_v2::check_coin_deny_list_v2_during_signing;
@@ -224,6 +228,10 @@ mod batch_verification_tests;
 #[cfg(test)]
 #[path = "unit_tests/coin_deny_list_tests.rs"]
 mod coin_deny_list_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/coin_regulation_tests.rs"]
+mod coin_regulation_tests;
 
 #[cfg(test)]
 #[path = "unit_tests/auth_unit_test_utils.rs"]
@@ -297,10 +305,12 @@ pub struct AuthorityMetrics {
     pub(crate) staggered_submission_excess_copies: Histogram,
     pub(crate) staggered_submission_signal_band: IntGauge,
     pub(crate) staggered_submission_active: IntGauge,
+    pub(crate) staggered_submission_node_config_enabled: IntGauge,
     pub(crate) staggered_submission_signal_transitions: IntCounterVec,
     pub(crate) staggered_submission_commit_copies: IntCounterVec,
     pub(crate) staggered_submission_band_duration_commits: HistogramVec,
     pub(crate) staggered_submission_duplication_ratio: Gauge,
+    pub(crate) staggered_submission_window_consensus_user_transactions: IntGauge,
 
     pub(crate) authority_overload_status: IntGauge,
     pub(crate) authority_load_shedding_percentage: IntGauge,
@@ -317,6 +327,7 @@ pub struct AuthorityMetrics {
     pub consensus_handler_congested_transactions: IntCounter,
     pub consensus_handler_unpaid_amplification_deferrals: IntCounter,
     pub consensus_handler_double_spend_deferrals: IntCounter,
+    pub consensus_handler_checkpoint_queue_forced_flushes: IntCounter,
     pub consensus_handler_double_spend_conflict_count: HistogramVec,
     pub consensus_handler_double_spend_conflicting_authority: IntCounterVec,
     pub consensus_handler_cancelled_transactions: IntCounter,
@@ -632,6 +643,12 @@ impl AuthorityMetrics {
                 registry,
             )
             .unwrap(),
+            staggered_submission_node_config_enabled: register_int_gauge_with_registry!(
+                "staggered_submission_node_config_enabled",
+                "The gauge is 1 when the node config property enable-staggered-submission-signal is true and 0 otherwise. Staggering also requires the staggered_submission_signal protocol flag.",
+                registry,
+            )
+            .unwrap(),
             staggered_submission_signal_transitions: register_int_counter_vec_with_registry!(
                 "staggered_submission_signal_transitions",
                 "Number of duplication-signal transitions, labeled by the band entered",
@@ -650,13 +667,21 @@ impl AuthorityMetrics {
                 "staggered_submission_band_duration_commits",
                 "Commits the duplication signal spent in a band before leaving it, by band left",
                 &["band"],
-                prometheus::exponential_buckets(1.0, 2.0, 18).unwrap(),
+                // The largest bucket is 2^21 commits, about 39 hours at 15 commits per
+                // second, so that hours spent off between activations stay measurable.
+                prometheus::exponential_buckets(1.0, 2.0, 22).unwrap(),
                 registry,
             )
             .unwrap(),
             staggered_submission_duplication_ratio: register_gauge_with_registry!(
                 "staggered_submission_duplication_ratio",
-                "Amplification measured by the duplication signal: excess duplicate copies as a fraction of unique user transactions over the signal window, compared against the band enter/exit ratios",
+                "Amplification measured by the duplication signal: excess duplicate copies as a fraction of unique user transactions over the signal window. The signal compares it against the band enter/exit ratios only when staggered_submission_window_consensus_user_transactions reaches the volume floor. Below the floor the signal treats the ratio as zero.",
+                registry,
+            )
+            .unwrap(),
+            staggered_submission_window_consensus_user_transactions: register_int_gauge_with_registry!(
+                "staggered_submission_window_consensus_user_transactions",
+                "User transactions in the duplication signal's window, duplicates included. The signal does not escalate while this is below the volume floor, which is the protocol's min consensus user transactions per commit times the window commits.",
                 registry,
             )
             .unwrap(),
@@ -703,6 +728,11 @@ impl AuthorityMetrics {
             consensus_handler_double_spend_deferrals: register_int_counter_with_registry!(
                 "consensus_handler_double_spend_deferrals",
                 "Number of transactions deferred due to owned object double-spend contention",
+                registry,
+            ).unwrap(),
+            consensus_handler_checkpoint_queue_forced_flushes: register_int_counter_with_registry!(
+                "consensus_handler_checkpoint_queue_forced_flushes",
+                "Number of commits that flushed the checkpoint queue because it had not emptied for checkpoint_queue_max_undrained_ms",
                 registry,
             ).unwrap(),
             consensus_handler_double_spend_conflict_count: register_histogram_vec_with_registry!(
@@ -1166,6 +1196,7 @@ impl AuthorityState {
         let checked_input_objects = rtd_transaction_checks::check_transaction_input(
             epoch_store.protocol_config(),
             epoch_store.reference_gas_price(),
+            epoch_store.epoch(),
             tx_data,
             input_objects,
             &receiving_objects,
@@ -1173,11 +1204,28 @@ impl AuthorityState {
             &self.config.verifier_signing_config,
         )?;
 
+        let declared_withdrawals = tx_data.process_funds_withdrawals_for_signing(
+            self.chain_identifier,
+            self.coin_reservation_resolver.as_ref(),
+        )?;
+
+        let mut freeze_list_type_reads = 0;
         self.handle_coin_deny_list_checks(
             tx_data,
             &checked_input_objects,
             &receiving_objects,
+            &declared_withdrawals,
             epoch_store,
+            &mut freeze_list_type_reads,
+        )?;
+
+        self.handle_coin_regulation_checks(
+            tx_data,
+            &checked_input_objects,
+            &receiving_objects,
+            &declared_withdrawals,
+            epoch_store,
+            &mut freeze_list_type_reads,
         )?;
 
         Ok(checked_input_objects)
@@ -1188,14 +1236,12 @@ impl AuthorityState {
         tx_data: &TransactionData,
         checked_input_objects: &CheckedInputObjects,
         receiving_objects: &ReceivingObjects,
+        declared_withdrawals: &BTreeMap<AccumulatorObjId, (u64, TypeTag, RtdAddress)>,
         epoch_store: &Arc<AuthorityPerEpochStore>,
+        freeze_list_type_reads: &mut u64,
     ) -> RtdResult<()> {
         use rtd_types::balance::Balance;
-
-        let declared_withdrawals = tx_data.process_funds_withdrawals_for_signing(
-            self.chain_identifier,
-            self.coin_reservation_resolver.as_ref(),
-        )?;
+        use rtd_types::gas_coin::GAS;
 
         let funds_withdrawals = declared_withdrawals
             .values()
@@ -1216,15 +1262,206 @@ impl AuthorityState {
         }
 
         if epoch_store.protocol_config().enable_coin_deny_list_v2() {
+            let object_store = self.get_object_store();
+            // Coin types migrated to `rtd::coin_regulation` are regulated by the FreezeList instead
+            // of the deny list. The deny list names coin types, and the FreezeList keys them by type
+            // tag.
+            let coin_types: BTreeMap<String, TypeTag> = checked_input_objects
+                .inner()
+                .iter_objects()
+                .chain(receiving_objects.iter_objects())
+                .filter_map(|object| object.coin_type_maybe())
+                .chain(
+                    declared_withdrawals
+                        .values()
+                        .filter_map(|(_, type_tag, _)| {
+                            Balance::maybe_get_balance_type_param(type_tag)
+                        }),
+                )
+                .filter(|coin_type| !GAS::is_gas_type(coin_type))
+                .map(|coin_type| (coin_type_name(&coin_type), coin_type))
+                .collect();
+            let check_migrated = epoch_store.protocol_config().enable_coin_regulation();
+            if check_migrated {
+                Self::add_freeze_list_type_reads(
+                    epoch_store,
+                    freeze_list_type_reads,
+                    coin_types.len(),
+                )?;
+            }
+            let is_migrated: &dyn Fn(&str) -> RtdResult<bool> = if check_migrated {
+                &|name: &str| match coin_types.get(name) {
+                    Some(coin_type) => has_latest_coin_type_state(object_store.as_ref(), coin_type),
+                    None => Ok(false),
+                }
+            } else {
+                &|_: &str| Ok(false)
+            };
             check_coin_deny_list_v2_during_signing(
                 tx_data.sender(),
                 checked_input_objects,
                 receiving_objects,
                 funds_withdrawals,
-                &self.get_object_store(),
+                &object_store,
+                is_migrated,
             )?;
         }
 
+        Ok(())
+    }
+
+    /// Rejects what the FreezeList execution check would, for the coin types and addresses the
+    /// inputs prove the transaction touches; execution remains authoritative.
+    fn handle_coin_regulation_checks(
+        &self,
+        tx_data: &TransactionData,
+        checked_input_objects: &CheckedInputObjects,
+        receiving_objects: &ReceivingObjects,
+        declared_withdrawals: &BTreeMap<AccumulatorObjId, (u64, TypeTag, RtdAddress)>,
+        epoch_store: &AuthorityPerEpochStore,
+        freeze_list_type_reads: &mut u64,
+    ) -> RtdResult<()> {
+        use rtd_types::balance::Balance;
+        use rtd_types::gas_coin::GAS;
+
+        if !epoch_store.protocol_config().enable_coin_regulation()
+            || !epoch_store.freeze_list_exists()
+        {
+            return Ok(());
+        }
+
+        let sender = tx_data.sender();
+        let seize_auths = sender_seize_auths(
+            sender,
+            epoch_store.epoch(),
+            checked_input_objects.inner().iter_objects(),
+        );
+        // Maps each address to whether the transaction only seizes from it, as a seized coin's ID
+        // or owner, or a FrozenAddress withdrawal's source.
+        let mut addresses = BTreeMap::<RtdAddress, /* only_seized */ bool>::new();
+        let mut add = |address: RtdAddress, seized: bool| {
+            *addresses.entry(address).or_insert(true) &= seized;
+        };
+        add(sender, false);
+        add(tx_data.gas_owner(), false);
+        for object in checked_input_objects.inner().iter_objects() {
+            if object.is_package() {
+                continue;
+            }
+            let seized = seized_coin_address(&seize_auths, sender, object).is_some();
+            let id_and_owners =
+                std::iter::once(object.id().into()).chain(object.owner().owner_addresses());
+            for address in id_and_owners {
+                add(address, seized);
+            }
+        }
+        for receiving in receiving_objects.iter() {
+            add(receiving.object_ref.0.into(), false);
+            if let Some(object) = receiving.object.as_object() {
+                debug_assert!(object.is_address_owned());
+                for owner in object.owner().owner_addresses() {
+                    add(owner, false);
+                }
+            }
+        }
+        let seized_from: BTreeSet<RtdAddress> = tx_data
+            .kind()
+            .get_funds_withdrawals()
+            .filter_map(|withdrawal| match &withdrawal.withdraw_from {
+                rtd_types::transaction::WithdrawFrom::FrozenAddress { seized_from, .. } => {
+                    Some(*seized_from)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut coin_types = BTreeSet::new();
+        // As with the deny list, only top-level coins and withdrawals name coin types.
+        coin_types.extend(
+            checked_input_objects
+                .inner()
+                .iter_objects()
+                .chain(receiving_objects.iter_objects())
+                .filter_map(|object| object.coin_type_maybe()),
+        );
+        for (_, balance_type, funder) in declared_withdrawals.values() {
+            add(*funder, seized_from.contains(funder));
+            coin_types.extend(Balance::maybe_get_balance_type_param(balance_type));
+        }
+        coin_types.retain(|coin_type| !GAS::is_gas_type(coin_type));
+        // Freezing a system object blocks nothing.
+        addresses.retain(|a, _| !ObjectID::from(*a).is_system_object());
+        if coin_types.is_empty() {
+            return Ok(());
+        }
+
+        Self::add_freeze_list_type_reads(epoch_store, freeze_list_type_reads, coin_types.len())?;
+        let object_store = self.get_object_store();
+        let mut with_frozen_addresses = vec![];
+        for coin_type in coin_types {
+            let Some(state) = get_latest_coin_type_state(object_store.as_ref(), &coin_type)? else {
+                continue;
+            };
+            if state.paused {
+                return Err(UserInputError::CoinTypeGlobalPause {
+                    coin_type: coin_type_name(&coin_type),
+                }
+                .into());
+            }
+            if state.num_frozen_addresses > 0 {
+                with_frozen_addresses.push(coin_type);
+            }
+        }
+        if with_frozen_addresses.is_empty() {
+            return Ok(());
+        }
+        Self::check_freeze_list_reads(
+            with_frozen_addresses.len().saturating_mul(addresses.len()) as u64,
+            epoch_store
+                .protocol_config()
+                .max_freeze_list_address_reads(),
+            "address",
+        )?;
+        for coin_type in with_frozen_addresses {
+            for (address, only_seized) in &addresses {
+                // A SeizeAuth lifts a freeze only on an address the transaction only seizes from.
+                if *only_seized && seize_auths.get(address).is_some_and(|t| *t == coin_type) {
+                    continue;
+                }
+                if is_latest_address_frozen(object_store.as_ref(), &coin_type, *address)? {
+                    return Err(UserInputError::AddressDeniedForCoin {
+                        address: *address,
+                        coin_type: coin_type_name(&coin_type),
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds per-type `reads` to `total` before they are made, and rejects the transaction if `total`
+    /// reaches `max_freeze_list_type_reads`, as execution does.
+    fn add_freeze_list_type_reads(
+        epoch_store: &AuthorityPerEpochStore,
+        total: &mut u64,
+        reads: usize,
+    ) -> RtdResult<()> {
+        *total = total.saturating_add(reads as u64);
+        Self::check_freeze_list_reads(
+            *total,
+            epoch_store.protocol_config().max_freeze_list_type_reads(),
+            "coin type",
+        )
+    }
+
+    fn check_freeze_list_reads(reads: u64, max_reads: u64, kind: &str) -> RtdResult<()> {
+        if reads >= max_reads {
+            return Err(UserInputError::SizeLimitExceeded {
+                limit: format!("maximum FreezeList {kind} reads in a transaction"),
+                value: max_reads.to_string(),
+            }
+            .into());
+        }
         Ok(())
     }
 
@@ -1293,7 +1530,40 @@ impl AuthorityState {
         // in the consensus handler. Validation still runs to prevent spam transactions with
         // invalid object versions, and is necessary to handle recently created objects.
         self.get_cache_writer()
-            .validate_owned_object_versions(&owned_objects)
+            .validate_owned_object_versions(&owned_objects)?;
+
+        self.check_seize_auths_for_frozen_addresses(&checked_input_objects, epoch_store)
+    }
+
+    /// Fails with an invariant violation if a `SeizeAuth<T>` input is for an address that is not
+    /// frozen for `T`, since an unfreeze is permitted only after all of the address's SeizeAuths are
+    /// destroyed. Owned inputs must already be checked as live, since an old version can outlive its
+    /// SeizeAuth.
+    fn check_seize_auths_for_frozen_addresses(
+        &self,
+        checked_input_objects: &CheckedInputObjects,
+        epoch_store: &AuthorityPerEpochStore,
+    ) -> RtdResult<()> {
+        if !epoch_store.protocol_config().enable_coin_regulation()
+            || !epoch_store.freeze_list_exists()
+        {
+            return Ok(());
+        }
+        let object_store = self.get_object_store();
+        for object in checked_input_objects.inner().iter_objects() {
+            let Some((coin_type, frozen, _)) = parse_seize_auth(object) else {
+                continue;
+            };
+            if !is_latest_address_frozen(object_store.as_ref(), coin_type, frozen)? {
+                debug_fatal!(
+                    "SeizeAuth {} is for {frozen}, which is not frozen for {}",
+                    object.id(),
+                    coin_type_name(coin_type)
+                );
+                return Err(RtdErrorKind::ExecutionInvariantViolation.into());
+            }
+        }
+        Ok(())
     }
 
     /// Used for early client validation check for transactions before submission to server.
@@ -2027,6 +2297,7 @@ impl AuthorityState {
             input_objects,
             epoch_store.protocol_config(),
             epoch_store.reference_gas_price(),
+            epoch_store.epoch(),
         ) {
             Ok(result) => result,
             Err(e) => return ExecutionOutput::Fatal(e),
@@ -2661,6 +2932,9 @@ impl AuthorityState {
         Self::check_protocol_version(supported_protocol_versions, epoch_store.protocol_version());
 
         let metrics = Arc::new(AuthorityMetrics::new(prometheus_registry));
+        metrics
+            .staggered_submission_node_config_enabled
+            .set(config.enable_staggered_submission_signal as i64);
         let (tx_ready_certificates, rx_ready_certificates) = unbounded_channel();
         let execution_scheduler = Arc::new(ExecutionScheduler::new(
             execution_cache_trait_pointers.object_cache_reader.clone(),
@@ -2893,6 +3167,13 @@ impl AuthorityState {
         self.execution_cache_trait_pointers
             .testing_api
             .database_for_testing()
+    }
+
+    #[cfg(all(test, not(tidehunter)))]
+    pub(crate) fn execution_cache_trait_pointers_for_testing(
+        &self,
+    ) -> &ExecutionCacheTraitPointers {
+        &self.execution_cache_trait_pointers
     }
 
     /// Access to the underlying authority store for diagnostic tooling (db-shell).
@@ -4550,6 +4831,25 @@ impl AuthorityState {
     }
 
     #[instrument(level = "debug", skip_all)]
+    fn create_freeze_list_tx(
+        &self,
+        epoch_store: &Arc<AuthorityPerEpochStore>,
+    ) -> Option<EndOfEpochTransactionKind> {
+        if !epoch_store.protocol_config().create_freeze_list() {
+            info!("freeze list creation not enabled");
+            return None;
+        }
+
+        if epoch_store.freeze_list_exists() {
+            return None;
+        }
+
+        let tx = EndOfEpochTransactionKind::new_freeze_list_create();
+        info!("Creating FreezeListCreate tx");
+        Some(tx)
+    }
+
+    #[instrument(level = "debug", skip_all)]
     fn create_execution_time_observations_tx(
         &self,
         epoch_store: &Arc<AuthorityPerEpochStore>,
@@ -4683,8 +4983,10 @@ impl AuthorityState {
         // >1 checkpoint.
         last_checkpoint: CheckpointSequenceNumber,
     ) -> CheckpointBuilderResult<(RtdSystemState, TransactionEffects)> {
+        // The order of these transactions is part of the protocol and must not change.
         let mut txns = Vec::new();
 
+        // === One-time setup ===
         if let Some(tx) = self.create_authenticator_state_tx(epoch_store) {
             txns.push(tx);
         }
@@ -4700,6 +5002,8 @@ impl AuthorityState {
         if let Some(tx) = self.create_deny_list_state_tx(epoch_store) {
             txns.push(tx);
         }
+
+        // === Every epoch ===
         if let Some(tx) = self.create_execution_time_observations_tx(
             epoch_store,
             end_of_epoch_observation_keys,
@@ -4707,10 +5011,11 @@ impl AuthorityState {
         ) {
             txns.push(tx);
         }
+
+        // === One-time setup ===
         if let Some(tx) = self.create_accumulator_root_tx(epoch_store) {
             txns.push(tx);
         }
-
         if let Some(tx) = self.create_coin_registry_tx(epoch_store) {
             txns.push(tx);
         }
@@ -4723,6 +5028,11 @@ impl AuthorityState {
         if let Some(tx) = self.create_forwarding_address_registry_tx(epoch_store) {
             txns.push(tx);
         }
+        if let Some(tx) = self.create_freeze_list_tx(epoch_store) {
+            txns.push(tx);
+        }
+
+        // === Every epoch ===
         if let Some(tx) = self.create_write_accumulator_storage_cost_tx(epoch_store) {
             txns.push(tx);
         }

@@ -12,6 +12,7 @@ list.
 -  [Struct `ConfigKey`](#rtd_deny_list_ConfigKey)
 -  [Struct `AddressKey`](#rtd_deny_list_AddressKey)
 -  [Struct `GlobalPauseKey`](#rtd_deny_list_GlobalPauseKey)
+-  [Struct `MigratedKey`](#rtd_deny_list_MigratedKey)
 -  [Struct `PerTypeConfigCreated`](#rtd_deny_list_PerTypeConfigCreated)
 -  [Struct `PerTypeList`](#rtd_deny_list_PerTypeList)
 -  [Constants](#@Constants_0)
@@ -23,6 +24,8 @@ list.
 -  [Function `v2_disable_global_pause`](#rtd_deny_list_v2_disable_global_pause)
 -  [Function `v2_is_global_pause_enabled_current_epoch`](#rtd_deny_list_v2_is_global_pause_enabled_current_epoch)
 -  [Function `v2_is_global_pause_enabled_next_epoch`](#rtd_deny_list_v2_is_global_pause_enabled_next_epoch)
+-  [Function `v2_mark_migrated`](#rtd_deny_list_v2_mark_migrated)
+-  [Function `v2_is_migrated`](#rtd_deny_list_v2_is_migrated)
 -  [Function `migrate_v1_to_v2`](#rtd_deny_list_migrate_v1_to_v2)
 -  [Function `add_per_type_config`](#rtd_deny_list_add_per_type_config)
 -  [Function `borrow_per_type_config_mut`](#rtd_deny_list_borrow_per_type_config_mut)
@@ -39,7 +42,14 @@ list.
 -  [Function `per_type_list`](#rtd_deny_list_per_type_list)
 
 
-<pre><code><b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
+<pre><code><b>use</b> <a href="../std/address.md#std_address">std::address</a>;
+<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
+<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
+<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
+<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
+<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
+<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
+<b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
 <b>use</b> <a href="../rtd/accumulator_settlement.md#rtd_accumulator_settlement">rtd::accumulator_settlement</a>;
 <b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
 <b>use</b> <a href="../rtd/bag.md#rtd_bag">rtd::bag</a>;
@@ -57,13 +67,6 @@ list.
 <b>use</b> <a href="../rtd/tx_context.md#rtd_tx_context">rtd::tx_context</a>;
 <b>use</b> <a href="../rtd/vec_map.md#rtd_vec_map">rtd::vec_map</a>;
 <b>use</b> <a href="../rtd/vec_set.md#rtd_vec_set">rtd::vec_set</a>;
-<b>use</b> <a href="../std/address.md#std_address">std::address</a>;
-<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
-<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
-<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
-<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
-<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
-<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
 </code></pre>
 
 
@@ -201,6 +204,34 @@ The setting key used to store the global pause setting in the <code>Config</code
 
 
 <dl>
+</dl>
+
+
+</details>
+
+<a name="rtd_deny_list_MigratedKey"></a>
+
+## Struct `MigratedKey`
+
+The dynamic field key on <code><a href="../rtd/deny_list.md#rtd_deny_list_DenyList">DenyList</a></code> marking a type's deny list as migrated to
+<code><a href="../rtd/coin_regulation.md#rtd_coin_regulation">rtd::coin_regulation</a></code>. The field exists iff the type has migrated.
+
+
+<pre><code><b>public</b> <b>struct</b> <a href="../rtd/deny_list.md#rtd_deny_list_MigratedKey">MigratedKey</a> <b>has</b> <b>copy</b>, drop, store
+</code></pre>
+
+
+
+<details>
+<summary>Fields</summary>
+
+
+<dl>
+<dt>
+<code>0: <a href="../rtd/deny_list.md#rtd_deny_list_ConfigKey">rtd::deny_list::ConfigKey</a></code>
+</dt>
+<dd>
+</dd>
 </dl>
 
 
@@ -605,6 +636,63 @@ meaningless to add them to the deny list.
     <b>let</b> per_type_config = <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.<a href="../rtd/deny_list.md#rtd_deny_list_borrow_per_type_config">borrow_per_type_config</a>(per_type_index, per_type_key);
     <b>let</b> setting_name = <a href="../rtd/deny_list.md#rtd_deny_list_GlobalPauseKey">GlobalPauseKey</a>();
     per_type_config.read_setting_for_next_epoch(setting_name).destroy_or!(<b>false</b>)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_deny_list_v2_mark_migrated"></a>
+
+## Function `v2_mark_migrated`
+
+Mark the type as migrated to <code><a href="../rtd/coin_regulation.md#rtd_coin_regulation">rtd::coin_regulation</a></code>. Aborts if it is already marked.
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/deny_list.md#rtd_deny_list_v2_mark_migrated">v2_mark_migrated</a>(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &<b>mut</b> <a href="../rtd/deny_list.md#rtd_deny_list_DenyList">rtd::deny_list::DenyList</a>, per_type_index: u64, per_type_key: vector&lt;u8&gt;)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/deny_list.md#rtd_deny_list_v2_mark_migrated">v2_mark_migrated</a>(
+    <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &<b>mut</b> <a href="../rtd/deny_list.md#rtd_deny_list_DenyList">DenyList</a>,
+    per_type_index: u64,
+    per_type_key: vector&lt;u8&gt;,
+) {
+    df::add(&<b>mut</b> <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.id, <a href="../rtd/deny_list.md#rtd_deny_list_MigratedKey">MigratedKey</a>(<a href="../rtd/deny_list.md#rtd_deny_list_ConfigKey">ConfigKey</a> { per_type_index, per_type_key }), <b>true</b>);
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_deny_list_v2_is_migrated"></a>
+
+## Function `v2_is_migrated`
+
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/deny_list.md#rtd_deny_list_v2_is_migrated">v2_is_migrated</a>(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &<a href="../rtd/deny_list.md#rtd_deny_list_DenyList">rtd::deny_list::DenyList</a>, per_type_index: u64, per_type_key: vector&lt;u8&gt;): bool
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/deny_list.md#rtd_deny_list_v2_is_migrated">v2_is_migrated</a>(
+    <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &<a href="../rtd/deny_list.md#rtd_deny_list_DenyList">DenyList</a>,
+    per_type_index: u64,
+    per_type_key: vector&lt;u8&gt;,
+): bool {
+    df::exists(&<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.id, <a href="../rtd/deny_list.md#rtd_deny_list_MigratedKey">MigratedKey</a>(<a href="../rtd/deny_list.md#rtd_deny_list_ConfigKey">ConfigKey</a> { per_type_index, per_type_key }))
 }
 </code></pre>
 

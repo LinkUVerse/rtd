@@ -298,6 +298,7 @@ public fun create_system_objects(scenario: &mut Scenario) {
     rtd::random::create_for_testing(scenario.ctx());
     rtd::deny_list::create_for_testing(scenario.ctx());
     rtd::display_registry::create_for_testing(scenario.ctx());
+    rtd::coin_regulation::create_for_testing(scenario.ctx());
     scenario.next_tx(sender);
 }
 

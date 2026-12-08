@@ -1,7 +1,7 @@
 // Copyright (c) LinkU Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::transfer_coin;
+use crate::rpc::transfer_coin;
 use rtd_macros::sim_test;
 use rtd_rpc_api::Client;
 use rtd_sdk_types::Address;

@@ -216,7 +216,7 @@ pub struct CommitterLayer {
 impl ServiceConfig {
     /// Configuration matching [`Self::default()`] but with every
     /// pipeline explicitly enabled and the committer layer
-    /// initialised from [`CommitterConfig::default()`]. Rtdtable
+    /// initialised from [`CommitterConfig::default()`]. Suitable
     /// for surfacing as a TOML example.
     pub fn example() -> Self {
         Self {

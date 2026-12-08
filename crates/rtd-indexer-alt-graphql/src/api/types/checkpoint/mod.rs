@@ -7,33 +7,30 @@ use anyhow::Context as _;
 use async_graphql::Context;
 use async_graphql::Object;
 use async_graphql::connection::Connection;
+use bytes::Bytes;
 use rtd_indexer_alt_reader::kv_loader::KvLoader;
-use rtd_rpc_cursor::CursorKind;
-use rtd_rpc_cursor::CursorToken;
-use rtd_rpc_cursor::Position;
 use rtd_types::crypto::AuthorityStrongQuorumSignInfo;
 use rtd_types::digests::CheckpointDigest;
 use rtd_types::message_envelope::Message;
 use rtd_types::messages_checkpoint::CheckpointCommitment;
-use rtd_types::messages_checkpoint::CheckpointContents as NativeCheckpointContents;
 use rtd_types::messages_checkpoint::CheckpointSummary;
 
 use crate::api::query::Query;
 use crate::api::scalars::base64::Base64;
 use crate::api::scalars::cursor::ByteCursor;
-use crate::api::scalars::cursor::JsonCursor;
-use crate::api::scalars::cursor::MultiCursor;
 use crate::api::scalars::cursor::OpaqueCursor;
 use crate::api::scalars::date_time::DateTime;
 use crate::api::scalars::id::Id;
 use crate::api::scalars::uint53::UInt53;
 use crate::api::types::available_range::AvailableRangeKey;
 use crate::api::types::checkpoint::filter::CheckpointFilter;
-use crate::api::types::checkpoint::filter::checked_checkpoint_bounds;
+use crate::api::types::checkpoint::filter::checkpoint_bounds;
 use crate::api::types::checkpoint::filter::cp_by_epoch;
 use crate::api::types::checkpoint::filter::cp_unfiltered;
 use crate::api::types::epoch::Epoch;
 use crate::api::types::gas::GasCostSummary;
+use crate::api::types::ledger_cursor::Envelope;
+use crate::api::types::ledger_cursor::EnvelopeRef;
 use crate::api::types::transaction::CTransaction;
 use crate::api::types::transaction::Transaction;
 use crate::api::types::transaction::filter::TransactionFilter;
@@ -65,29 +62,21 @@ pub(crate) struct Checkpoint {
     pub(crate) streamed_data: Option<Arc<ProcessedCheckpoint>>,
 }
 
+/// The `Checkpoint` fields that are resolved from the checkpoint's summary and validator
+/// signature.
 #[derive(Clone)]
-struct CheckpointContents {
+struct CheckpointSummaryFields {
     scope: Scope,
-    contents: Option<(
-        CheckpointSummary,
-        NativeCheckpointContents,
-        AuthorityStrongQuorumSignInfo,
-    )>,
+    summary: Option<(CheckpointSummary, AuthorityStrongQuorumSignInfo)>,
     /// When set, transactions are resolved from this streamed data instead of the database.
     streamed_data: Option<Arc<ProcessedCheckpoint>>,
 }
 
-/// Validated checkpoint cursor coordinates.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointToken {
-    /// Tracks the originating `CursorToken`'s kind, so it can be reproduced on re-encode.
-    kind: CursorKind,
-    checkpoint: u64,
-}
+/// A decoded checkpoint cursor: the sequence number of the checkpoint it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointToken(u64);
 
-/// Compatibility dispatch over the on-wire cursor formats: `CursorToken` (primary) or the
-/// legacy JSON cursor (secondary).
-pub type CCheckpoint = MultiCursor<OpaqueCursor<CheckpointToken>, JsonCursor<u64>>;
+pub type CCheckpoint = OpaqueCursor<CheckpointToken>;
 
 /// Checkpoints contain finalized transactions and are used for node synchronization and global transaction ordering.
 #[Object]
@@ -117,22 +106,51 @@ impl Checkpoint {
         .transpose()
     }
 
+    // Checkpoint contents can be much larger than the summary, so this field loads them on its
+    // own, and the flattened summary fields never fetch them. It is declared before the flattened
+    // field because async-graphql tries resolvers in declaration order, and the flattened
+    // resolver fetches the summary before it checks whether it owns the requested field.
+    /// The Base64 serialized BCS bytes of this checkpoint's contents.
+    async fn content_bcs(&self, ctx: &Context<'_>) -> Option<Result<Base64, RpcError>> {
+        async {
+            if let Some(processed) = &self.streamed_data {
+                return Ok(Some(Base64::from(processed.contents_bcs.as_ref())));
+            }
+
+            let kv_loader: &KvLoader = ctx.data()?;
+            let Some(contents) = kv_loader
+                .load_one_checkpoint_contents_bcs(self.sequence_number)
+                .await
+                .context("Failed to fetch checkpoint contents")?
+            else {
+                return Ok(None);
+            };
+
+            Ok(Some(Base64::from(contents.as_ref())))
+        }
+        .await
+        .transpose()
+    }
+
     #[graphql(flatten)]
-    async fn contents(&self, ctx: &Context<'_>) -> Result<CheckpointContents, RpcError> {
+    async fn summary_fields(&self, ctx: &Context<'_>) -> Result<CheckpointSummaryFields, RpcError> {
         if let Some(processed) = &self.streamed_data {
-            CheckpointContents::from_streamed_checkpoint(self.scope.clone(), processed)
+            Ok(CheckpointSummaryFields::from_streamed_checkpoint(
+                self.scope.clone(),
+                processed,
+            ))
         } else {
-            CheckpointContents::fetch(ctx, self.scope.clone(), self.sequence_number).await
+            CheckpointSummaryFields::fetch(ctx, self.scope.clone(), self.sequence_number).await
         }
     }
 }
 
 #[Object]
-impl CheckpointContents {
+impl CheckpointSummaryFields {
     /// A commitment by the committee at each checkpoint on the artifacts of the checkpoint.
     /// e.g., object checkpoint states
     async fn artifacts_digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
 
         for commitment in &summary.checkpoint_commitments {
             if let CheckpointCommitment::CheckpointArtifactsDigest(digest) = commitment {
@@ -145,37 +163,37 @@ impl CheckpointContents {
 
     /// A 32-byte hash that uniquely identifies the checkpoint, encoded in Base58. This is a hash of the checkpoint's summary.
     async fn digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Ok(summary.digest().base58_encode()))
     }
 
     /// A 32-byte hash that uniquely identifies the checkpoint's content, encoded in Base58.
     async fn content_digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Ok(summary.content_digest.base58_encode()))
     }
 
     /// The epoch that this checkpoint is part of.
     async fn epoch(&self) -> Option<Epoch> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Epoch::with_id(self.scope.clone(), summary.epoch))
     }
 
     /// The total number of transactions in the network by the end of this checkpoint.
     async fn network_total_transactions(&self) -> Option<UInt53> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(summary.network_total_transactions.into())
     }
 
     /// The digest of the previous checkpoint's summary.
     async fn previous_checkpoint_digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Ok(summary.previous_digest.as_ref()?.base58_encode()))
     }
 
     /// The computation cost, storage cost, storage rebate, and non-refundable storage fee accumulated during this epoch, up to and including this checkpoint. These values increase monotonically across checkpoints in the same epoch, and reset on epoch boundaries.
     async fn rolling_gas_summary(&self) -> Option<GasCostSummary> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(GasCostSummary::from(
             summary.epoch_rolling_gas_cost_summary.clone(),
         ))
@@ -184,7 +202,7 @@ impl CheckpointContents {
     /// The Base64 serialized BCS bytes of this checkpoint's summary.
     async fn summary_bcs(&self) -> Option<Result<Base64, RpcError>> {
         async {
-            let Some((summary, _, _)) = &self.contents else {
+            let Some((summary, _)) = &self.summary else {
                 return Ok(None);
             };
             Ok(Some(Base64::from(
@@ -195,24 +213,10 @@ impl CheckpointContents {
         .transpose()
     }
 
-    /// The Base64 serialized BCS bytes of this checkpoint's contents.
-    async fn content_bcs(&self) -> Option<Result<Base64, RpcError>> {
-        async {
-            let Some((_, content, _)) = &self.contents else {
-                return Ok(None);
-            };
-            Ok(Some(Base64::from(
-                bcs::to_bytes(content).context("Failed to serialize checkpoint content")?,
-            )))
-        }
-        .await
-        .transpose()
-    }
-
     /// The timestamp at which the checkpoint is agreed to have happened according to consensus. Transactions that access time in this checkpoint will observe this timestamp.
     async fn timestamp(&self) -> Option<Result<DateTime, RpcError>> {
         async {
-            let Some((summary, _, _)) = &self.contents else {
+            let Some((summary, _)) = &self.summary else {
                 return Ok(None);
             };
 
@@ -224,7 +228,7 @@ impl CheckpointContents {
 
     /// The aggregation of signatures from a quorum of validators for the checkpoint proposal.
     async fn validator_signatures(&self) -> Option<Result<ValidatorAggregatedSignature, RpcError>> {
-        let (_, _, authority_info) = self.contents.as_ref()?;
+        let (_, authority_info) = self.summary.as_ref()?;
         Some(Ok(ValidatorAggregatedSignature::with_authority_info(
             self.scope.clone(),
             authority_info.clone(),
@@ -242,7 +246,7 @@ impl CheckpointContents {
         #[graphql(validator(custom = "TFValidator"))] filter: Option<TransactionFilter>,
     ) -> Option<Result<StreamConnection<Transaction>, RpcError>> {
         async {
-            let Some((summary, _, _)) = &self.contents else {
+            let Some((summary, _)) = &self.summary else {
                 return Ok(None);
             };
 
@@ -358,14 +362,13 @@ impl Checkpoint {
             return Ok(Connection::new(false, false));
         };
 
-        let Some(cp_bounds) = checked_checkpoint_bounds(
+        let Some(cp_bounds) = checkpoint_bounds(
             filter.after_checkpoint.map(u64::from),
             filter.at_checkpoint.map(u64::from),
             filter.before_checkpoint.map(u64::from),
             reader_lo,
             cp_hi_inclusive,
-        )?
-        else {
+        ) else {
             return Ok(Connection::new(false, false));
         };
 
@@ -383,134 +386,60 @@ impl Checkpoint {
     }
 }
 
-impl CheckpointContents {
-    /// Attempt to fill the contents. If the contents are already filled, returns a clone,
-    /// otherwise attempts to fetch from the store. The resulting value may still have an empty
-    /// contents field, because it could not be found in the store.
+impl CheckpointSummaryFields {
+    /// Fetch the checkpoint's summary and signature from the store. The resulting value has an
+    /// empty `summary` field if the store does not have the checkpoint.
     pub(crate) async fn fetch(
         ctx: &Context<'_>,
         scope: Scope,
         sequence_number: u64,
     ) -> Result<Self, RpcError> {
         let kv_loader: &KvLoader = ctx.data()?;
-        let contents = kv_loader
-            .load_one_checkpoint(sequence_number)
+        let summary = kv_loader
+            .load_one_checkpoint_summary(sequence_number)
             .await
-            .context("Failed to fetch checkpoint contents")?;
+            .context("Failed to fetch checkpoint summary")?;
 
         Ok(Self {
             scope,
-            contents,
+            summary,
             streamed_data: None,
         })
     }
 
     /// Construct from pre-processed streamed checkpoint data.
-    fn from_streamed_checkpoint(
-        scope: Scope,
-        processed: &Arc<ProcessedCheckpoint>,
-    ) -> Result<Self, RpcError> {
-        Ok(Self {
+    fn from_streamed_checkpoint(scope: Scope, processed: &Arc<ProcessedCheckpoint>) -> Self {
+        Self {
             scope,
-            contents: Some((
-                processed.summary.clone(),
-                processed.contents.clone(),
-                processed.signature.clone(),
-            )),
+            summary: Some((processed.summary.clone(), processed.signature.clone())),
             streamed_data: Some(Arc::clone(processed)),
-        })
+        }
     }
 }
 
 impl CheckpointToken {
     /// Mint the edge cursor for the checkpoint at the given sequence number.
     pub fn cursor(checkpoint: u64) -> CCheckpoint {
-        CCheckpoint::new(OpaqueCursor::new(Self {
-            kind: CursorKind::Item,
-            checkpoint,
-        }))
+        OpaqueCursor::new(Self(checkpoint))
     }
-}
 
-impl CCheckpoint {
+    /// The checkpoint the cursor names.
     pub(crate) fn sequence_number(&self) -> u64 {
-        match self {
-            CCheckpoint::Primary(c) => c.checkpoint,
-            CCheckpoint::Secondary(c) => **c,
-        }
-    }
-
-    /// The underlying checkpoint cursor token. A legacy JSON cursor carries only the sequence
-    /// number, so it is reproduced as an `Item` token.
-    pub(crate) fn token(&self) -> CheckpointToken {
-        match self {
-            CCheckpoint::Primary(c) => (**c).clone(),
-            CCheckpoint::Secondary(c) => CheckpointToken {
-                kind: CursorKind::Item,
-                checkpoint: **c,
-            },
-        }
+        self.0
     }
 }
 
 impl ByteCursor for CheckpointToken {
     fn decode_cursor(bytes: &[u8]) -> anyhow::Result<Self> {
-        CursorToken::decode(bytes)?.try_into()
-    }
-
-    fn encode_cursor(&self) -> bytes::Bytes {
-        CursorToken::from(self).encode()
-    }
-}
-
-impl From<&CCheckpoint> for CursorToken {
-    fn from(cursor: &CCheckpoint) -> Self {
-        CursorToken::from(&cursor.token())
-    }
-}
-
-impl From<&CheckpointToken> for CursorToken {
-    fn from(token: &CheckpointToken) -> Self {
-        CursorToken {
-            kind: token.kind,
-            position: Position::Checkpoints {
-                checkpoint: token.checkpoint,
-            },
-        }
-    }
-}
-
-impl TryFrom<CursorToken> for CheckpointToken {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        let Position::Checkpoints { checkpoint } = token.position else {
-            anyhow::bail!("invalid cursor");
+        let Envelope::Checkpoint(checkpoint) = Envelope::decode(bytes)? else {
+            anyhow::bail!("Not a checkpoint cursor");
         };
-        Ok(Self {
-            kind: token.kind,
-            checkpoint,
-        })
+
+        Ok(Self(checkpoint))
     }
-}
 
-impl TryFrom<CursorToken> for CCheckpoint {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        Ok(CCheckpoint::new(OpaqueCursor::new(
-            CheckpointToken::try_from(token)?,
-        )))
-    }
-}
-
-impl Eq for CCheckpoint {}
-
-/// Cursors minted by different paths can disagree on the kind, so pagination only compares the
-/// checkpoint coordinate.
-impl PartialEq for CCheckpoint {
-    fn eq(&self, other: &Self) -> bool {
-        self.sequence_number() == other.sequence_number()
+    fn encode_cursor(&self) -> Bytes {
+        EnvelopeRef::Checkpoint(self.0).encode()
     }
 }
 
@@ -521,11 +450,6 @@ mod tests {
     use fastcrypto::encoding::Base64 as B64;
     use fastcrypto::encoding::Encoding;
 
-    /// Legacy pg-style cursor: a bare JSON-encoded checkpoint sequence number.
-    fn legacy_cursor(checkpoint: u64) -> CCheckpoint {
-        CCheckpoint::Secondary(JsonCursor::new(checkpoint))
-    }
-
     #[test]
     fn primary_cursor_roundtrips() {
         let cursor = CheckpointToken::cursor(42);
@@ -534,21 +458,15 @@ mod tests {
         assert_eq!(decoded, cursor);
     }
 
-    /// A legacy cursor paginates the same as a grpc cursor at the same sequence number.
+    /// A cursor for another type, or in the protobuf format earlier releases issued, must not
+    /// decode as a checkpoint cursor.
     #[test]
-    fn legacy_cursor_matches_primary() {
-        assert_eq!(legacy_cursor(42).sequence_number(), 42);
-        assert_eq!(legacy_cursor(42), CheckpointToken::cursor(42));
-    }
+    fn rejects_other_cursor_types() {
+        // kind=ITEM, checkpoints { checkpoint: 7 }.
+        let protobuf = [0x28, 0x01, 0x32, 0x02, 0x08, 0x07];
+        assert!(CCheckpoint::decode_cursor(&B64::encode(protobuf)).is_err());
 
-    /// A token scoped to another endpoint must not decode as a checkpoint cursor.
-    #[test]
-    fn rejects_wrong_variant_cursor() {
-        let token = CursorToken::item(Position::Transactions {
-            checkpoint: 1,
-            tx_seq: 2,
-        });
-        let encoded = B64::encode(token.encode());
-        assert!(CCheckpoint::decode_cursor(&encoded).is_err());
+        let owned = crate::api::types::transaction::TransactionToken::checkpoint_start(1);
+        assert!(CCheckpoint::decode_cursor(&owned.encode_cursor()).is_err());
     }
 }

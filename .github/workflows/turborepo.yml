@@ -1,4 +1,4 @@
-name: Move formatter JS CI
+name: Turborepo CI
 
 on:
   push:

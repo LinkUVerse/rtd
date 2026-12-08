@@ -26,6 +26,7 @@ use linku_common::debug_fatal;
 use rtd_types::TypeTag;
 use rtd_types::allowance::parse_allowance_object;
 use rtd_types::base_types::{ObjectID, SequenceNumber, RtdAddress};
+use rtd_types::coin_regulation::{is_seize_auth_for, seized_coin_address, sender_seize_auths};
 use rtd_types::effects::{AccumulatorOperation, AccumulatorValue};
 use rtd_types::error::{ExecutionError, RtdResult};
 use rtd_types::execution::DynamicallyLoadedObjectMetadata;
@@ -645,6 +646,8 @@ impl InvariantChecker {
         let gas_owner = sponsor.as_ref().unwrap_or(sender);
 
         let mut authenticated_for_mutation = MutationAuthorization::new(*sender, *sponsor);
+        let seize_auths =
+            sender_seize_auths(*sender, store.cur_epoch, store.input_objects.values());
 
         // Mark input objects as authenticated.
         let objects_authenticated_for_mutation = store
@@ -660,7 +663,11 @@ impl InvariantChecker {
                                 "Gas object must be owned by sender or sponsor"
                             );
                         } else {
-                            assert!(sender == a, "Input object must be owned by sender");
+                            assert!(
+                                sender == a
+                                    || seized_coin_address(&seize_auths, *sender, obj).is_some(),
+                                "Input object must be owned by sender or seized with a SeizeAuth"
+                            );
                         }
                         Some(id)
                     }
@@ -714,13 +721,27 @@ impl InvariantChecker {
             authenticated_for_mutation.insert_authenticated_object(id, kind)?;
         }
 
+        // A SeizeAuth authorizes Splits from an address that no signer owns, whether or not an
+        // object has that ID. Such a Split source is not walked, and its Splits are authorized
+        // below.
+        let is_seize_backed = |key: &(RtdAddress, TypeTag)| {
+            let Some(id) = store.post_execution_check_inputs.seize_auth_ids.get(key) else {
+                return false;
+            };
+            let Some(seize_auth) = store.input_objects.get(id) else {
+                return false;
+            };
+            is_seize_auth_for(seize_auth, key.0, &key.1)
+        };
         let object_funds_split_sources = store
             .execution_results
             .accumulator_events
             .iter()
             .filter_map(|event| {
+                let key = (event.write.address.address, event.write.address.ty.clone());
                 (matches!(&event.write.operation, AccumulatorOperation::Split)
-                    && matches!(&event.write.value, AccumulatorValue::Integer(_)))
+                    && matches!(&event.write.value, AccumulatorValue::Integer(_))
+                    && !is_seize_backed(&key))
                 .then_some(ObjectID::from(event.write.address.address))
             })
             .collect::<BTreeSet<_>>();
@@ -856,7 +877,8 @@ impl InvariantChecker {
             // Authorized if it is:
             // - A merge/deposit (anyone can deposit)
             // - A withdrawal
-            //   - with a corresponding input reservation (the signer's or allowance-backed)
+            //   - with a corresponding input reservation (the signer's, allowance-backed, or
+            //     SeizeAuth-backed)
             //   - from an object authenticated for mutation
             //   - for the gas payment (potentially from a GasCoin send_funds transfer)
             let authorized = match event.write.operation {
@@ -865,7 +887,8 @@ impl InvariantChecker {
                     let is_authorized_input_reservation = input_reservations.contains_key(&key)
                         && (address == *sender
                             || address == *gas_owner
-                            || is_allowance_backed(&key));
+                            || is_allowance_backed(&key)
+                            || is_seize_backed(&key));
                     is_authorized_input_reservation
                         || authenticated_for_mutation.is_authenticated_as_object(address)
                         || (*type_tag == rtd_balance_type
@@ -876,8 +899,9 @@ impl InvariantChecker {
             assert!(
                 authorized,
                 "Unauthenticated funds-accumulator Split at address {address} for type \
-                 {type_tag}: no signer or allowance-backed input reservation, address is not an \
-                 authenticated object, and it is not the final gas payment address balance"
+                 {type_tag}: no signer, allowance-backed, or SeizeAuth-backed input reservation, \
+                 address is not an authenticated object, and it is not the final gas payment \
+                 address balance"
             );
         }
 

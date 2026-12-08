@@ -88,6 +88,7 @@ fn main() {
         .init();
 
     drop(metrics_rt);
+    runtimes.start_metrics(&prometheus_registry);
 
     info!("Rtd Node version: {VERSION}");
     info!(
@@ -131,8 +132,14 @@ fn main() {
     let (runtime_shutdown_tx, runtime_shutdown_rx) = broadcast::channel::<()>(1);
 
     let server_version = ServerVersion::new(env!("CARGO_BIN_NAME"), VERSION);
+    let rpc_runtime = runtimes
+        .rpc
+        .as_ref()
+        .map(|runtime| runtime.handle().clone());
     runtimes.rtd_node.spawn(async move {
-        match rtd_node::RtdNode::start_async(config, registry_service, server_version).await {
+        match rtd_node::RtdNode::start_async(config, registry_service, server_version, rpc_runtime)
+            .await
+        {
             Ok(rtd_node) => node_once_cell_clone
                 .set(rtd_node)
                 .expect("Failed to set node in AsyncOnceCell"),

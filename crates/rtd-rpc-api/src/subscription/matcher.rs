@@ -30,7 +30,6 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
-use std::sync::Arc;
 use std::sync::LazyLock;
 
 use rtd_inverted_index::BitmapKey;
@@ -41,12 +40,12 @@ use rtd_inverted_index::TX_UNIVERSE_VALUE;
 use rtd_inverted_index::encode_dimension_key;
 use rtd_inverted_index::for_each_event_dimension;
 use rtd_inverted_index::for_each_transaction_dimension;
-use rtd_types::full_checkpoint_content::Checkpoint;
 use rtd_types::transaction::TransactionDataAPI as _;
 use tokio::sync::mpsc;
 use tracing::trace;
 
 use super::MatchedCheckpoint;
+use super::SubscriptionCheckpoint;
 use super::SubscriptionKind;
 use super::SubscriptionLifecycleGuard;
 use super::SubscriptionMatches;
@@ -133,14 +132,14 @@ pub(crate) struct CheckpointKeys {
 /// have at least one filtered subscriber, using the same `rtd-inverted-index`
 /// visitors the persistent index uses.
 pub(crate) fn extract_checkpoint_keys(
-    checkpoint: &Checkpoint,
+    checkpoint: &SubscriptionCheckpoint,
     tx_space: bool,
     event_space: bool,
 ) -> CheckpointKeys {
     CheckpointKeys {
         tx: tx_space.then(|| {
             checkpoint
-                .transactions
+                .transactions()
                 .iter()
                 .map(|tx| {
                     let mut keys = KeySet::default();
@@ -154,7 +153,7 @@ pub(crate) fn extract_checkpoint_keys(
                         &tx.transaction,
                         &tx.effects,
                         tx.events.as_ref(),
-                        &checkpoint.object_set,
+                        checkpoint.object_set(),
                         |dim, value| {
                             keys.insert(PrehashedKey::new(encode_dimension_key(dim, value)));
                         },
@@ -165,7 +164,7 @@ pub(crate) fn extract_checkpoint_keys(
         }),
         events: event_space.then(|| {
             checkpoint
-                .transactions
+                .transactions()
                 .iter()
                 .map(|tx| {
                     let event_count = tx.events.as_ref().map(|e| e.data.len()).unwrap_or(0);
@@ -223,9 +222,8 @@ struct Subscriber {
     guard: SubscriptionLifecycleGuard,
     /// Checkpoints processed since this subscriber last received any frame.
     checkpoints_since_frame: u32,
-    /// Whether this subscriber still needs its initial progress frame. Enabled
-    /// for every transaction and event subscriber and filtered checkpoint
-    /// subscribers.
+    /// Whether this subscriber's initial progress frame is still pending: set
+    /// when the subscription requires one and none was emitted at registration.
     needs_start_frame: bool,
     /// Anchor keys this subscriber registered (one per term), for O(terms)
     /// removal.
@@ -263,6 +261,7 @@ impl SubscriptionMatcher {
         spec: SubscriptionSpec,
         sender: mpsc::Sender<SubscriptionUpdate>,
         guard: SubscriptionLifecycleGuard,
+        needs_start_frame: bool,
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -288,11 +287,6 @@ impl SubscriptionMatcher {
                 terms.push(compile_term(term));
             }
         }
-
-        let needs_start_frame = match spec.kind {
-            SubscriptionKind::Checkpoints => spec.query.is_some(),
-            SubscriptionKind::Transactions | SubscriptionKind::Events => true,
-        };
 
         self.subs.insert(
             id,
@@ -350,7 +344,7 @@ impl SubscriptionMatcher {
     /// matcher holds a filtered subscriber in that space.
     pub(crate) fn dispatch_with_keys(
         &mut self,
-        checkpoint: &Arc<Checkpoint>,
+        checkpoint: &SubscriptionCheckpoint,
         keys: &CheckpointKeys,
         interval: u32,
     ) -> usize {
@@ -358,9 +352,9 @@ impl SubscriptionMatcher {
             return 0;
         }
 
-        let cp = checkpoint.summary.sequence_number;
-        let tx_hi = checkpoint.summary.data().network_total_transactions;
-        let tx_lo = tx_hi - checkpoint.transactions.len() as u64;
+        let cp = checkpoint.summary().sequence_number;
+        let tx_hi = checkpoint.summary().network_total_transactions;
+        let tx_lo = tx_hi - checkpoint.transactions().len() as u64;
 
         let mut matches: HashMap<u64, SubscriptionMatches> = HashMap::new();
 
@@ -469,7 +463,7 @@ impl SubscriptionMatcher {
         // Whether any transaction carries events, computed once for the
         // unfiltered-events synthesis below.
         let any_events = checkpoint
-            .transactions
+            .transactions()
             .iter()
             .any(|tx| tx.events.as_ref().is_some_and(|e| !e.data.is_empty()));
 
@@ -519,7 +513,7 @@ impl SubscriptionMatcher {
                 // empty checkpoints on the watermark-tick path.
                 match sub.spec.kind {
                     SubscriptionKind::Checkpoints => Some(SubscriptionMatches::Checkpoint),
-                    SubscriptionKind::Transactions => (!checkpoint.transactions.is_empty())
+                    SubscriptionKind::Transactions => (!checkpoint.transactions().is_empty())
                         .then_some(SubscriptionMatches::AllTransactions),
                     SubscriptionKind::Events => {
                         any_events.then_some(SubscriptionMatches::AllEvents)
@@ -531,7 +525,7 @@ impl SubscriptionMatcher {
 
             let update = match payload {
                 Some(matched) => SubscriptionUpdate::Matched(MatchedCheckpoint {
-                    checkpoint: Arc::clone(checkpoint),
+                    checkpoint: checkpoint.clone(),
                     matches: matched,
                 }),
                 None => {
@@ -630,13 +624,14 @@ mod tests {
     use move_core_types::account_address::AccountAddress;
     use move_core_types::identifier::Identifier;
     use move_core_types::language_storage::StructTag;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use rtd_inverted_index::BitmapQuery;
     use rtd_rpc::proto::rtd::rpc::v2 as proto;
     use rtd_types::base_types::ObjectID;
     use rtd_types::base_types::RtdAddress;
     use rtd_types::event::Event;
     use rtd_types::test_checkpoint_data_builder::TestCheckpointBuilder;
-    use std::sync::atomic::Ordering;
 
     /// Interval high enough that no test below triggers a tick incidentally.
     const NO_TICK: u32 = 1000;
@@ -663,6 +658,16 @@ mod tests {
         filter.object_id = Some(object_id.to_string());
         let mut literal = proto::TransactionLiteral::default();
         literal.predicate = Some(proto::transaction_literal::Predicate::AffectedObject(
+            filter,
+        ));
+        literal
+    }
+
+    fn affected_address_literal(address: RtdAddress) -> proto::TransactionLiteral {
+        let mut filter = proto::AffectedAddressFilter::default();
+        filter.address = Some(address.to_string());
+        let mut literal = proto::TransactionLiteral::default();
+        literal.predicate = Some(proto::transaction_literal::Predicate::AffectedAddress(
             filter,
         ));
         literal
@@ -721,14 +726,20 @@ mod tests {
             .try_reserve()
             .expect("test subscription requires subscriber capacity");
         let guard = SubscriptionLifecycleGuard::new(kind, filtered, reservation, metrics);
-        matcher.insert(SubscriptionSpec { kind, query }, sender, guard);
+        let spec = SubscriptionSpec { kind, query };
+        let needs_start_frame = spec.needs_start_frame();
+        matcher.insert(spec, sender, guard, needs_start_frame);
         receiver
     }
 
     /// Extract this matcher's own keys, then dispatch: the standalone-driver
     /// convenience these unit tests use. Production extracts once in the
     /// dispatcher and calls `dispatch_with_keys` directly.
-    fn dispatch(matcher: &mut SubscriptionMatcher, checkpoint: &Arc<Checkpoint>, interval: u32) {
+    fn dispatch(
+        matcher: &mut SubscriptionMatcher,
+        checkpoint: &SubscriptionCheckpoint,
+        interval: u32,
+    ) {
         let keys = extract_checkpoint_keys(
             checkpoint,
             !matcher.tx_anchor.is_empty(),
@@ -738,7 +749,7 @@ mod tests {
     }
 
     /// One checkpoint with one transaction per sender index, in order.
-    fn checkpoint(seq: u64, senders: &[u8]) -> Arc<Checkpoint> {
+    fn checkpoint(seq: u64, senders: &[u8]) -> SubscriptionCheckpoint {
         let mut builder = TestCheckpointBuilder::new(seq);
         for &sender in senders {
             builder = builder.start_transaction(sender).finish_transaction();
@@ -746,7 +757,7 @@ mod tests {
         // `build_checkpoint` adds this checkpoint's tx count on top, so the
         // built summary reports `network_total_transactions = 100 + len`.
         builder = builder.with_network_total_transactions(100);
-        Arc::new(builder.build_checkpoint())
+        Arc::new(builder.build_checkpoint()).into()
     }
 
     fn recv_matches(receiver: &mut mpsc::Receiver<SubscriptionUpdate>) -> SubscriptionMatches {
@@ -763,11 +774,14 @@ mod tests {
         }
     }
 
-    fn recv_start_tick(receiver: &mut mpsc::Receiver<SubscriptionUpdate>, checkpoint: &Checkpoint) {
-        let cp = checkpoint.summary.sequence_number;
+    fn recv_start_tick(
+        receiver: &mut mpsc::Receiver<SubscriptionUpdate>,
+        checkpoint: &SubscriptionCheckpoint,
+    ) {
+        let cp = checkpoint.summary().sequence_number;
         assert!(cp > 0, "a start tick requires a pre-checkpoint position");
-        let tx_lo = checkpoint.summary.data().network_total_transactions
-            - checkpoint.transactions.len() as u64;
+        let tx_lo = checkpoint.summary().network_total_transactions
+            - checkpoint.transactions().len() as u64;
         assert_eq!(recv_tick(receiver), (cp - 1, tx_lo));
     }
 
@@ -809,6 +823,36 @@ mod tests {
         // A checkpoint with only sender 1 produces no frame.
         dispatch(&mut matcher, &checkpoint(2, &[1, 1]), NO_TICK);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn affected_address_filter_matches_sender_outside_affected_addresses() {
+        let mut matcher = SubscriptionMatcher::default();
+        let metrics = metrics();
+        let query = tx_query(vec![affected_address_literal(addr(0))]);
+        let mut receiver = subscribe(
+            &mut matcher,
+            SubscriptionKind::Transactions,
+            Some(query),
+            &metrics,
+        );
+
+        // Model a sponsored transaction that only touches shared objects: the
+        // sender signs, but owns nothing the transaction reads or writes, so
+        // its `AffectedAddress` key is absent.
+        let cp1 = checkpoint(1, &[0, 1]);
+        let mut keys = extract_checkpoint_keys(&cp1, true, false);
+        let affected_key = PrehashedKey::new(encode_dimension_key(
+            IndexDimension::AffectedAddress,
+            addr(0).as_ref(),
+        ));
+        let tx_keys = keys.tx.as_mut().unwrap();
+        assert!(tx_keys[0].remove(&affected_key));
+        assert!(!tx_keys[1].contains(&affected_key));
+
+        matcher.dispatch_with_keys(&cp1, &keys, NO_TICK);
+        recv_start_tick(&mut receiver, &cp1);
+        assert_eq!(transaction_indices(recv_matches(&mut receiver)), vec![0]);
     }
 
     #[test]
@@ -918,7 +962,7 @@ mod tests {
             .start_transaction(1)
             .with_events(vec![test_event(package, "EventA")])
             .finish_transaction();
-        let checkpoint = Arc::new(builder.build_checkpoint());
+        let checkpoint = Arc::new(builder.build_checkpoint()).into();
 
         let mut matcher = SubscriptionMatcher::default();
         let metrics = metrics();
@@ -1006,7 +1050,7 @@ mod tests {
             .start_transaction(0)
             .with_events(vec![test_event(package, "EventA")])
             .finish_transaction();
-        let checkpoint = Arc::new(builder.build_checkpoint());
+        let checkpoint = Arc::new(builder.build_checkpoint()).into();
 
         let mut matcher = SubscriptionMatcher::default();
         let metrics = metrics();
@@ -1141,6 +1185,7 @@ mod tests {
             },
             sender,
             guard,
+            true,
         );
         assert_eq!(counters.reserved(), 1);
 

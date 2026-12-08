@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(crate) mod accumulator;
+pub mod balance_tracking;
 mod fingerprint;
 pub(crate) mod object_store;
 #[cfg(test)]
@@ -17,13 +18,8 @@ use indexmap::set::IndexSet;
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
 use move_binary_format::partial_vm_error;
 use move_core_types::{
-    account_address::AccountAddress,
-    annotated_value::{MoveTypeLayout, MoveValue},
-    annotated_visitor as AV,
-    language_storage::StructTag,
-    runtime_value as R,
-    u256::U256,
-    vm_status::StatusCode,
+    account_address::AccountAddress, annotated_value::MoveTypeLayout, language_storage::StructTag,
+    runtime_value as R, u256::U256, vm_status::StatusCode,
 };
 use move_vm_runtime::execution::values::{GlobalValue, Reference, StructRef, Value};
 use move_vm_runtime::natives::extensions::NativeExtensionMarker;
@@ -37,22 +33,26 @@ use rtd_types::{
     RTD_ACCUMULATOR_ROOT_OBJECT_ID, RTD_ADDRESS_ALIAS_STATE_OBJECT_ID,
     RTD_AUTHENTICATOR_STATE_OBJECT_ID, RTD_BRIDGE_OBJECT_ID, RTD_CLOCK_OBJECT_ID,
     RTD_COIN_REGISTRY_OBJECT_ID, RTD_DENY_LIST_OBJECT_ID, RTD_DISPLAY_REGISTRY_OBJECT_ID,
-    RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID, RTD_RANDOMNESS_STATE_OBJECT_ID,
-    RTD_SYSTEM_STATE_OBJECT_ID, TypeTag,
+    RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID, RTD_FREEZE_LIST_OBJECT_ID,
+    RTD_RANDOMNESS_STATE_OBJECT_ID, RTD_SYSTEM_STATE_OBJECT_ID, TypeTag,
     base_types::{MoveObjectType, ObjectID, SequenceNumber, RtdAddress},
     committee::EpochId,
     error::{ExecutionError, VMMemoryLimitExceededSubStatusCode},
     execution::DynamicallyLoadedObjectMetadata,
     execution_status::ExecutionErrorKind,
-    id::UID,
     metrics::ExecutionMetrics,
     move_package::MovePackage,
     object::{MoveObject, Owner},
     storage::{ImplicitSystemObjectResolver, ObjectFundsSufficiency, RuntimeObjectResolver},
 };
+use rtd_types::{assert_invariant, invariant_violation, make_invariant_violation};
 use tracing::error;
 
 pub use accumulator::*;
+pub use balance_tracking::{
+    BalanceTotals, BalanceTracking, BalancesBefore, TrackedContents, add_to_totals,
+    layout_contains_balance, merge_totals, object_contents, walk_contents,
+};
 
 pub enum ObjectEvent {
     /// Transfer to a new address or object. Or make it shared or immutable.
@@ -94,6 +94,8 @@ pub struct RuntimeResults {
     pub deleted_object_ids: Set<ObjectID>,
     pub settlement_input_rtd: u64,
     pub settlement_output_rtd: u64,
+    /// Set only when balances are tracked.
+    pub balances_before: Option<BalancesBefore>,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +150,9 @@ pub struct ObjectRuntime<'a> {
     clock: Option<GlobalValue>,
     // inventories for test scenario
     pub(crate) test_inventories: TestInventories,
+    /// Set once a test scenario ends a transaction, which clears `new_ids` but keeps the child
+    /// objects and root versions.
+    test_scenario_reset: bool,
     // the internal state
     pub(crate) state: ObjectRuntimeState,
     // whether or not this TX is gas metered
@@ -167,6 +172,8 @@ pub enum TransferResult {
 
 pub struct InputObject {
     pub contained_uids: BTreeSet<ObjectID>,
+    /// Empty unless balances are tracked.
+    pub balances: BalanceTotals,
     pub version: SequenceNumber,
     pub owner: Owner,
 }
@@ -200,27 +207,55 @@ impl<'a> ObjectRuntime<'a> {
         protocol_config: &'a ProtocolConfig,
         metrics: Arc<ExecutionMetrics>,
         epoch_id: EpochId,
-    ) -> Self {
+        track_balances: bool,
+    ) -> PartialVMResult<Self> {
         let mut input_object_owners = BTreeMap::new();
         let mut root_version = BTreeMap::new();
         let mut wrapped_object_containers = BTreeMap::new();
+        let mut balances_before = track_balances.then(BalancesBefore::new);
         for (id, input_object) in input_objects {
             let InputObject {
                 contained_uids,
+                balances,
                 version,
                 owner,
             } = input_object;
             input_object_owners.insert(id, owner);
-            debug_assert!(contained_uids.contains(&id));
+            if !contained_uids.contains(&id) {
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "Input {id} does not contain its own UID"
+                ));
+            }
+            if let Some(before) = &mut balances_before {
+                before.record(
+                    id,
+                    TrackedContents {
+                        uids: contained_uids.clone(),
+                        balances,
+                    },
+                )?;
+            }
             for contained_uid in contained_uids {
-                root_version.insert(contained_uid, version);
+                let prev = root_version.insert(contained_uid, version);
+                if prev.is_some() {
+                    return Err(partial_vm_error!(
+                        UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                        "UID {contained_uid} found in more than one input"
+                    ));
+                }
                 if contained_uid != id {
                     let prev = wrapped_object_containers.insert(contained_uid, id);
-                    debug_assert!(prev.is_none());
+                    if let Some(prev) = prev {
+                        return Err(partial_vm_error!(
+                            UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                            "UID {contained_uid} found in both inputs {prev} and {id}"
+                        ));
+                    }
                 }
             }
         }
-        Self {
+        Ok(Self {
             child_object_store: ChildObjectStore::new(
                 object_resolver,
                 root_version,
@@ -229,10 +264,12 @@ impl<'a> ObjectRuntime<'a> {
                 protocol_config,
                 metrics.clone(),
                 epoch_id,
+                balances_before,
             ),
             system_object_resolver,
             clock: None,
             test_inventories: TestInventories::new(),
+            test_scenario_reset: false,
             state: ObjectRuntimeState {
                 input_objects: input_object_owners,
                 new_ids: Set::new(),
@@ -253,7 +290,7 @@ impl<'a> ObjectRuntime<'a> {
             is_metered,
             protocol_config,
             metrics,
-        }
+        })
     }
 
     pub fn borrow_clock(&mut self, layout: &R::MoveTypeLayout) -> PartialVMResult<Value> {
@@ -454,6 +491,7 @@ impl<'a> ObjectRuntime<'a> {
             RTD_DISPLAY_REGISTRY_OBJECT_ID,
             RTD_ADDRESS_ALIAS_STATE_OBJECT_ID,
             RTD_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID,
+            RTD_FREEZE_LIST_OBJECT_ID,
         ]
         .contains(&id);
         let transfer_result = if self.state.new_ids.contains(&id) {
@@ -649,11 +687,46 @@ impl<'a> ObjectRuntime<'a> {
         Ok(())
     }
 
+    pub(crate) fn mark_test_scenario_reset(&mut self) {
+        self.test_scenario_reset = true;
+        self.child_object_store.mark_test_scenario_reset();
+    }
+
+    /// WARNING! Only for values built from bytes, which only dev inspect with checks disabled
+    /// allows. Recording a UID exempts it from the parent check, and its dynamic fields are read at
+    /// `version`, which must be below the transaction's lamport version.
+    pub fn record_synthetic_uids_for_arbitrary_values(
+        &mut self,
+        ids: impl IntoIterator<Item = ObjectID>,
+        version: SequenceNumber,
+    ) {
+        self.child_object_store
+            .record_synthetic_uids_for_arbitrary_values(ids, version)
+    }
+
+    /// Fails if `parent` has no root version and is not new, meaning a UID was missed when walking
+    /// the objects read from storage. System objects are exempt, since their hard-coded UIDs are
+    /// never marked as new.
+    fn check_parent_is_tracked(&self, parent: ObjectID) -> PartialVMResult<()> {
+        if !self.test_scenario_reset
+            && !parent.is_system_object()
+            && !self.child_object_store.has_root_version(&parent)
+            && !self.state.new_ids.contains(&parent)
+        {
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "Parent {parent} has no root version and is not new"
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn child_object_exists(
         &mut self,
         parent: ObjectID,
         child: ObjectID,
     ) -> PartialVMResult<CacheMetadata<bool>> {
+        self.check_parent_is_tracked(parent)?;
         self.child_object_store.object_exists(parent, child)
     }
 
@@ -663,6 +736,7 @@ impl<'a> ObjectRuntime<'a> {
         child: ObjectID,
         child_type: &MoveObjectType,
     ) -> PartialVMResult<CacheMetadata<bool>> {
+        self.check_parent_is_tracked(parent)?;
         self.child_object_store
             .object_exists_and_has_type(parent, child, child_type)
     }
@@ -718,6 +792,7 @@ impl<'a> ObjectRuntime<'a> {
         child_fully_annotated_layout: &MoveTypeLayout,
         child_move_type: MoveObjectType,
     ) -> PartialVMResult<ObjectResult<CacheMetadata<&mut GlobalValue>>> {
+        self.check_parent_is_tracked(parent)?;
         let res = self.child_object_store.get_or_fetch_object(
             parent,
             child,
@@ -821,7 +896,14 @@ impl<'a> ObjectRuntime<'a> {
         let child_effects = self.child_object_store.take_effects().map_err(|e| {
             ExecutionError::invariant_violation(format!("Failed to take child object effects: {e}"))
         })?;
-        self.state.finish(loaded_child_objects, child_effects)
+        let balances_before = self.child_object_store.take_balances_before();
+        let mut results = self.state.finish(loaded_child_objects, child_effects)?;
+        assert_invariant!(
+            results.balances_before.is_none(),
+            "Balances before should only be set by the object runtime"
+        );
+        results.balances_before = balances_before;
+        Ok(results)
     }
 
     pub(crate) fn all_active_child_objects(&self) -> impl Iterator<Item = ActiveChildObject<'_>> {
@@ -990,6 +1072,7 @@ impl ObjectRuntimeState {
             deleted_object_ids: deleted_ids,
             settlement_input_rtd,
             settlement_output_rtd,
+            balances_before: None,
         })
     }
 
@@ -1134,54 +1217,4 @@ fn check_circular_ownership(
         }
     }
     Ok(())
-}
-
-/// WARNING! This function assumes that the bcs bytes have already been validated,
-/// and it will give an invariant violation otherwise.
-/// In short, we are relying on the invariant that the bytes are valid for objects
-/// in storage.  We do not need this invariant for dev-inspect, as the programmable
-/// transaction execution will validate the bytes before we get to this point.
-pub fn get_all_uids(
-    fully_annotated_layout: &MoveTypeLayout,
-    bcs_bytes: &[u8],
-) -> Result<BTreeSet<ObjectID>, /* invariant violation */ String> {
-    let mut ids = BTreeSet::new();
-    struct UIDTraversal<'i>(&'i mut BTreeSet<ObjectID>);
-    struct UIDCollector<'i>(&'i mut BTreeSet<ObjectID>);
-
-    impl<'b, 'l> AV::Traversal<'b, 'l> for UIDTraversal<'_> {
-        type Error = AV::Error;
-
-        fn traverse_struct(
-            &mut self,
-            driver: &mut AV::StructDriver<'_, 'b, 'l>,
-        ) -> Result<(), Self::Error> {
-            if driver.struct_layout().type_ == UID::type_() {
-                while driver.next_field(&mut UIDCollector(self.0))?.is_some() {}
-            } else {
-                while driver.next_field(self)?.is_some() {}
-            }
-            Ok(())
-        }
-    }
-
-    impl<'b, 'l> AV::Traversal<'b, 'l> for UIDCollector<'_> {
-        type Error = AV::Error;
-        fn traverse_address(
-            &mut self,
-            _driver: &AV::ValueDriver<'_, 'b, 'l>,
-            value: AccountAddress,
-        ) -> Result<(), Self::Error> {
-            self.0.insert(value.into());
-            Ok(())
-        }
-    }
-
-    MoveValue::visit_deserialize(
-        bcs_bytes,
-        fully_annotated_layout,
-        &mut UIDTraversal(&mut ids),
-    )
-    .map_err(|e| format!("Failed to deserialize. {e}"))?;
-    Ok(ids)
 }

@@ -44,7 +44,7 @@ use rtd_core::execution_cache::build_execution_cache;
 use rtd_core::randomness_round_receiver::{RandomnessRoundReceiver, RandomnessRoundReceiverHandle};
 use rtd_network::endpoint_manager::{AddressSource, EndpointId};
 use rtd_network::validator::server::RTD_TLS_SERVER_NAME;
-use rtd_types::full_checkpoint_content::Checkpoint;
+use rtd_types::full_checkpoint_content::{Checkpoint, LocallyBuiltCheckpoint};
 use rtd_types::node_role::NodeRole;
 
 use rtd_core::global_state_hasher::GlobalStateHashMetrics;
@@ -52,6 +52,7 @@ use rtd_core::storage::RestReadStore;
 use rtd_network::randomness;
 use rtd_rpc_api::ServerVersion;
 use rtd_rpc_api::subscription::SubscriptionService;
+use rtd_rpc_api::subscription::SubscriptionTip;
 use rtd_types::base_types::ConciseableName;
 use rtd_types::crypto::RandomnessRound;
 use rtd_types::digests::{
@@ -86,7 +87,7 @@ use linku_service::server_timing::server_timing_middleware;
 use rtd_config::node::{DBCheckpointConfig, RunWithRange};
 use rtd_config::node::{ForkCrashBehavior, ForkRecoveryConfig};
 use rtd_config::transaction_deny_config::TransactionDenyRules;
-use rtd_config::{ConsensusConfig, NodeConfig};
+use rtd_config::{ConsensusConfig, NodeConfig, RpcConfig};
 use rtd_core::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use rtd_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use rtd_core::authority::epoch_start_configuration::EpochStartConfigTrait;
@@ -97,8 +98,9 @@ use rtd_core::authority_server::{UserSubmissionPath, ValidatorService, Validator
 use rtd_core::checkpoints::checkpoint_executor::metrics::CheckpointExecutorMetrics;
 use rtd_core::checkpoints::checkpoint_executor::{CheckpointExecutor, StopReason};
 use rtd_core::checkpoints::{
-    CheckpointMetrics, CheckpointOutput, CheckpointService, CheckpointStore, LogCheckpointOutput,
-    SendCheckpointToStateSync, SubmitCheckpointToConsensus,
+    CheckpointMetrics, CheckpointOutput, CheckpointService, CheckpointStore,
+    LocallyBuiltCheckpointPublisher, LogCheckpointOutput, SendCheckpointToStateSync,
+    SubmitCheckpointToConsensus,
 };
 use rtd_core::consensus_adapter::{ConsensusAdapter, ConsensusAdapterMetrics};
 use rtd_core::consensus_manager::ConsensusManager;
@@ -311,6 +313,11 @@ pub struct RtdNode {
 
     subscription_service_checkpoint_sender: Option<tokio::sync::broadcast::Sender<Arc<Checkpoint>>>,
 
+    /// Publishes the checkpoints this validator builds to its RPC server's
+    /// subscriptions; present when `rpc.enable-validator-rpc` is set.
+    /// Handed to the checkpoint service of every epoch.
+    locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
+
     /// The embedded `rtd-rpc-store`, present when the node is a fullnode
     /// with indexing enabled. Held for the node's lifetime so its tip
     /// indexer keeps running (dropping it aborts the indexer). Exposed
@@ -337,6 +344,7 @@ impl RtdNode {
             config,
             registry_service,
             ServerVersion::new("rtd-node", "unknown"),
+            None,
         )
         .await
     }
@@ -478,23 +486,29 @@ impl RtdNode {
 
     /// Returns a boxed future so that node startup is compiled in this crate rather than in every
     /// binary that starts a node.
+    ///
+    /// RPC servers and the tasks behind them run on `rpc_runtime` when it is given, and on the
+    /// current runtime otherwise.
     pub fn start_async(
         config: NodeConfig,
         registry_service: RegistryService,
         server_version: ServerVersion,
+        rpc_runtime: Option<tokio::runtime::Handle>,
     ) -> BoxFuture<'static, Result<Arc<RtdNode>>> {
-        Self::start_async_impl(config, registry_service, server_version).boxed()
+        Self::start_async_impl(config, registry_service, server_version, rpc_runtime).boxed()
     }
 
     async fn start_async_impl(
         config: NodeConfig,
         registry_service: RegistryService,
         server_version: ServerVersion,
+        rpc_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<RtdNode>> {
         // Fail fast on config errors before starting any node components.
         if let Some(prober_config) = &config.address_prober {
             prober_config.validate()?;
         }
+        config.consensus_transaction_pool.validate()?;
 
         let mut config = config.clone();
         if config.supported_protocol_versions.is_none() {
@@ -606,7 +620,7 @@ impl RtdNode {
             .expect("Database read should not fail at init.");
 
         let backpressure_manager =
-            BackpressureManager::new_from_checkpoint_store(&checkpoint_store);
+            BackpressureManager::new_from_checkpoint_store(&checkpoint_store, &prometheus_registry);
 
         let store =
             AuthorityStore::open(perpetual_tables, &genesis, &config, &prometheus_registry).await?;
@@ -896,17 +910,34 @@ impl RtdNode {
             None
         };
 
-        let (http_servers, subscription_service_checkpoint_sender) = build_http_servers(
-            state.clone(),
-            state_sync_store,
-            &transaction_orchestrator.clone(),
-            &config,
-            &prometheus_registry,
-            server_version,
-            node_role,
-            embedded_rpc_store.as_ref(),
-        )
-        .await?;
+        let (http_servers, subscription_service_checkpoint_sender, locally_built_checkpoint_sender) =
+            build_http_servers(
+                state.clone(),
+                state_sync_store,
+                &transaction_orchestrator.clone(),
+                &config,
+                &prometheus_registry,
+                server_version,
+                node_role,
+                embedded_rpc_store.as_ref(),
+                rpc_runtime.as_ref(),
+            )
+            .await?;
+
+        let locally_built_checkpoint_publisher = match locally_built_checkpoint_sender {
+            Some(sender) => {
+                let highest_executed_checkpoint =
+                    checkpoint_store.get_highest_executed_checkpoint_seq_number()?;
+                Some(on_rpc_runtime(rpc_runtime.as_ref(), || {
+                    LocallyBuiltCheckpointPublisher::spawn(
+                        state.clone(),
+                        highest_executed_checkpoint,
+                        sender,
+                    )
+                }))
+            }
+            None => None,
+        };
 
         // Start the embedded rpc-store's tip indexer. It follows the tip
         // via the checkpoint executor's broadcast stream and backfills
@@ -985,6 +1016,7 @@ impl RtdNode {
                 checkpoint_metrics.clone(),
                 node_role,
                 randomness_receiver_handle.clone(),
+                locally_built_checkpoint_publisher.clone(),
             )
             .await?;
 
@@ -1077,6 +1109,7 @@ impl RtdNode {
 
             auth_agg,
             subscription_service_checkpoint_sender,
+            locally_built_checkpoint_publisher,
             embedded_rpc_store,
         };
 
@@ -1254,8 +1287,10 @@ impl RtdNode {
         let (discovery, discovery_server, endpoint_manager) = discovery_builder.build();
         let discovery_sender = discovery.sender();
 
+        let mut state_sync_config = config.p2p_config.state_sync.clone().unwrap_or_default();
+        state_sync_config.set_default_checkpoint_content_hedge_delay(config.intended_node_role());
         let (state_sync, state_sync_router) = state_sync::Builder::new()
-            .config(config.p2p_config.state_sync.clone().unwrap_or_default())
+            .config(state_sync_config)
             .store(state_sync_store)
             .archive_config(config.archive_reader_config())
             .discovery_sender(discovery_sender)
@@ -1417,6 +1452,7 @@ impl RtdNode {
         checkpoint_metrics: Arc<CheckpointMetrics>,
         node_role: NodeRole,
         randomness_receiver_handle: Arc<RandomnessRoundReceiverHandle>,
+        locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
     ) -> Result<ValidatorComponents> {
         let mut config_clone = config.clone();
         let consensus_config = config_clone
@@ -1514,6 +1550,7 @@ impl RtdNode {
             admission_queue,
             transaction_pool_context,
             node_role,
+            locally_built_checkpoint_publisher,
         )
         .await
     }
@@ -1549,6 +1586,7 @@ impl RtdNode {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_epoch_specific_validator_components(
         config: &NodeConfig,
         state: Arc<AuthorityState>,
@@ -1570,6 +1608,7 @@ impl RtdNode {
         admission_queue: Option<AdmissionQueueContext>,
         transaction_pool_context: Option<Arc<TransactionPoolContext>>,
         node_role: NodeRole,
+        locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
     ) -> Result<ValidatorComponents> {
         let checkpoint_service = Self::build_checkpoint_service(
             config,
@@ -1581,7 +1620,27 @@ impl RtdNode {
             state_hasher,
             checkpoint_metrics.clone(),
             node_role,
+            locally_built_checkpoint_publisher,
         );
+
+        // The checkpoint executor waits for checkpoints built before a restart to be rebuilt,
+        // and rebuilding them requires the consensus handler to reprocess commits. Backpressure
+        // is suppressed from the start of each epoch until the rebuild completes.
+        backpressure_manager.set_checkpoint_rebuild_pending(true);
+        {
+            let checkpoint_service = checkpoint_service.clone();
+            let backpressure_manager = backpressure_manager.clone();
+            let epoch_store = epoch_store.clone();
+            spawn_monitored_task!(async move {
+                epoch_store
+                    .within_alive_epoch(async move {
+                        checkpoint_service.wait_for_rebuilt_checkpoints().await;
+                        backpressure_manager.set_checkpoint_rebuild_pending(false);
+                    })
+                    .await
+                    .ok();
+            });
+        }
 
         // Clear the VSS public key from the previous epoch so any randomness round
         // signatures buffer in the channel until the new DKG completes.
@@ -1709,6 +1768,7 @@ impl RtdNode {
         state_hasher: Weak<GlobalStateHasher>,
         checkpoint_metrics: Arc<CheckpointMetrics>,
         node_role: NodeRole,
+        locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
     ) -> Arc<CheckpointService> {
         let checkpoint_output: Box<dyn CheckpointOutput> = if node_role.is_validator() {
             Box::new(SubmitCheckpointToConsensus::new(
@@ -1719,6 +1779,10 @@ impl RtdNode {
             ))
         } else {
             Box::new(LogCheckpointOutput::new(checkpoint_metrics.clone()))
+        };
+        let checkpoint_output = match locally_built_checkpoint_publisher {
+            Some(publisher) => publisher.wrap_output(checkpoint_output),
+            None => checkpoint_output,
         };
 
         let certified_checkpoint_output = SendCheckpointToStateSync::new(state_sync_handle);
@@ -1951,6 +2015,7 @@ impl RtdNode {
                 self.config.checkpoint_executor_config.clone(),
                 checkpoint_executor_metrics.clone(),
                 self.subscription_service_checkpoint_sender.clone(),
+                self.locally_built_checkpoint_publisher.clone(),
             );
 
             let run_with_range = self.config.run_with_range;
@@ -2218,6 +2283,7 @@ impl RtdNode {
                         admission_queue,
                         transaction_pool_context.clone(),
                         new_role,
+                        self.locally_built_checkpoint_publisher.clone(),
                     )
                     .await?;
                     self.update_address_prober_epoch(
@@ -2229,6 +2295,8 @@ impl RtdNode {
                     info!(
                         "This node has new role {new_role} and no longer runs consensus after reconfiguration"
                     );
+                    self.backpressure_manager
+                        .set_checkpoint_rebuild_pending(false);
                     None
                 }
             } else {
@@ -2264,6 +2332,7 @@ impl RtdNode {
                         self.checkpoint_metrics.clone(),
                         new_role,
                         self.randomness_receiver_handle.clone(),
+                        self.locally_built_checkpoint_publisher.clone(),
                     )
                     .await?;
 
@@ -2942,13 +3011,42 @@ async fn build_http_servers(
     server_version: ServerVersion,
     node_role: NodeRole,
     embedded_rpc_store: Option<&EmbeddedRpcStore>,
+    rpc_runtime: Option<&tokio::runtime::Handle>,
 ) -> Result<(
     HttpServers,
     Option<tokio::sync::broadcast::Sender<Arc<Checkpoint>>>,
+    Option<tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>>,
 )> {
-    // Validators do not expose these APIs
     if !node_role.is_fullnode() {
-        return Ok((HttpServers::default(), None));
+        // Validators only serve RPC when they opt in.
+        let Some(rpc_config) = config.rpc().filter(|rpc| rpc.enable_validator_rpc()) else {
+            return Ok((HttpServers::default(), None, None));
+        };
+        rpc_config.validate()?;
+        let (rpc_router, locally_built_checkpoint_sender) = build_validator_rpc_router(
+            state,
+            store,
+            config,
+            prometheus_registry,
+            server_version,
+            rpc_runtime,
+        )
+        .await;
+        return Ok((
+            on_rpc_runtime(rpc_runtime, || {
+                serve_rpc_router(config, rpc_config.http_address, rpc_router)
+            })?,
+            None,
+            Some(locally_built_checkpoint_sender),
+        ));
+    }
+
+    if let Some(rpc_config) = config.rpc() {
+        anyhow::ensure!(
+            !rpc_config.enable_validator_rpc(),
+            "rpc.enable-validator-rpc is only valid on validators"
+        );
+        rpc_config.validate()?;
     }
 
     info!("starting rpc service with config: {:?}", config.rpc);
@@ -2965,15 +3063,25 @@ async fn build_http_servers(
         .rpc
         .as_ref()
         .and_then(|rpc| rpc.subscription_max_subscribers);
-    let subscription_shards = config.rpc.as_ref().and_then(|rpc| rpc.subscription_shards);
+    let subscription_shards = config.rpc().map_or_else(
+        || RpcConfig::default().subscription_shards(),
+        RpcConfig::subscription_shards,
+    );
+    let initial_subscription_tip = state
+        .get_checkpoint_store()
+        .get_highest_executed_checkpoint()?
+        .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
     let (subscription_service_checkpoint_sender, subscription_service_handle) =
-        SubscriptionService::build(
-            prometheus_registry,
-            indexed_checkpoint,
-            subscription_watermark_interval,
-            subscription_max_subscribers,
-            subscription_shards,
-        );
+        on_rpc_runtime(rpc_runtime, || {
+            SubscriptionService::build(
+                prometheus_registry,
+                indexed_checkpoint,
+                subscription_watermark_interval,
+                subscription_max_subscribers,
+                Some(subscription_shards),
+                initial_subscription_tip,
+            )
+        });
     let rpc_router = {
         // Serve the index read paths from the embedded rpc-store when it
         // is enabled. Raw chain data comes from the perpetual / checkpoint
@@ -2990,7 +3098,6 @@ async fn build_http_servers(
         rpc_service.with_server_version(server_version);
 
         if let Some(config) = config.rpc.clone() {
-            config.validate()?;
             rpc_service.with_config(config);
         }
 
@@ -3011,42 +3118,41 @@ async fn build_http_servers(
         rpc_service.into_router().await
     };
 
-    let layers = ServiceBuilder::new()
-        .map_request(|mut request: axum::http::Request<_>| {
-            if let Some(connect_info) = request.extensions().get::<rtd_http::ConnectInfo>() {
-                let axum_connect_info = axum::extract::ConnectInfo(connect_info.remote_addr);
-                request.extensions_mut().insert(axum_connect_info);
-            }
-            request
-        })
-        .layer(axum::middleware::from_fn(server_timing_middleware))
-        // Setup a permissive CORS policy
-        .layer(
-            tower_http::cors::CorsLayer::new()
-                .allow_methods([http::Method::GET, http::Method::POST])
-                .allow_origin(tower_http::cors::Any)
-                .allow_headers(tower_http::cors::Any)
-                .expose_headers(tower_http::cors::Any),
+    let http_address = config.fullnode_http_address();
+    if let Some(json_rpc_address) = config.json_rpc_address {
+        warn!(
+            %json_rpc_address,
+            "json-rpc-address is deprecated and will be removed; set rpc.http-address instead, \
+             which takes precedence"
         );
+    }
 
-    let router = rpc_router.layer(layers);
+    Ok((
+        on_rpc_runtime(rpc_runtime, || {
+            serve_rpc_router(config, Some(http_address), rpc_router)
+        })?,
+        Some(subscription_service_checkpoint_sender),
+        None,
+    ))
+}
 
-    // On top of rtd-http's hardened defaults (bounded concurrent streams;
-    // transport keepalives stay disabled by default), bound connection
-    // lifetime: GOAWAY at the configured age and force-close after the grace
-    // period. The hard close is the only server-side mechanism that reclaims
-    // streams wedged behind HTTP/2 flow-control windows that a stalled peer
-    // never reopens, and connection age also bounds how long a vanished peer
-    // can pin connection state, which keepalives would otherwise detect.
-    let server_config = {
-        let rpc_config = config.rpc().cloned().unwrap_or_default();
-        let mut server_config = rtd_http::Config::default()
-            .max_connection_age_grace(rpc_config.max_connection_age_grace());
-        if let Some(age) = rpc_config.max_connection_age() {
-            server_config = server_config.max_connection_age(age);
-        }
-        server_config
-    };
+/// Runs `spawn` with `rpc_runtime`, when given, as the current runtime, so that the RPC tasks it
+/// spawns run there. `spawn` is synchronous because a runtime context cannot be held across an
+/// await point.
+fn on_rpc_runtime<T>(rpc_runtime: Option<&tokio::runtime::Handle>, spawn: impl FnOnce() -> T) -> T {
+    let _rpc_runtime_context = rpc_runtime.map(tokio::runtime::Handle::enter);
+    spawn()
+}
+
+/// Serves `rpc_router` over plain HTTP on `http_address` when it is given, and
+/// over TLS on `rpc.https-address` when `rpc.tls` is set.
+fn serve_rpc_router(
+    config: &NodeConfig,
+    http_address: Option<std::net::SocketAddr>,
+    rpc_router: axum::Router,
+) -> Result<HttpServers> {
+    let router = with_rpc_http_layers(rpc_router);
+    let server_config = rpc_server_config(config);
 
     let https = if let Some((tls_config, https_address)) = config
         .rpc()
@@ -3070,24 +3176,104 @@ async fn build_http_servers(
         None
     };
 
-    let http = rtd_http::Builder::new()
-        .config(server_config)
-        .serve(&config.json_rpc_address, router)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let http = http_address
+        .map(|http_address| -> Result<_> {
+            let http = rtd_http::Builder::new()
+                .config(server_config)
+                .serve(http_address, router)
+                .map_err(|e| anyhow::anyhow!(e))?;
 
-    info!(
-        http_address =? http.local_addr(),
-        "HTTP rpc server listening on {}",
-        http.local_addr()
-    );
+            info!(
+                http_address =? http.local_addr(),
+                "HTTP rpc server listening on {}",
+                http.local_addr()
+            );
 
-    Ok((
-        HttpServers {
-            http: Some(http),
-            https,
-        },
-        Some(subscription_service_checkpoint_sender),
-    ))
+            Ok(http)
+        })
+        .transpose()?;
+
+    Ok(HttpServers { http, https })
+}
+
+/// Builds the RPC router a validator serves, which streams each checkpoint as
+/// soon as the validator builds it; see `RpcConfig::enable_validator_rpc` for
+/// what it serves. Returns the router and the sender that feeds it locally
+/// built checkpoints.
+async fn build_validator_rpc_router(
+    state: Arc<AuthorityState>,
+    store: RocksDbStore,
+    config: &NodeConfig,
+    prometheus_registry: &Registry,
+    server_version: ServerVersion,
+    rpc_runtime: Option<&tokio::runtime::Handle>,
+) -> (
+    axum::Router,
+    tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>,
+) {
+    let rpc_config = config.rpc().cloned().unwrap_or_default();
+    info!("starting validator rpc service with config: {rpc_config:?}");
+
+    let (locally_built_checkpoint_sender, subscription_service_handle) =
+        on_rpc_runtime(rpc_runtime, || {
+            SubscriptionService::build_for_locally_built_checkpoints(
+                prometheus_registry,
+                rpc_config.subscription_watermark_interval,
+                rpc_config.subscription_max_subscribers,
+                Some(rpc_config.subscription_shards()),
+            )
+        });
+
+    let mut rpc_service = rtd_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));
+    rpc_service.with_server_version(server_version);
+    rpc_service.with_config(rpc_config);
+    rpc_service.with_metrics(prometheus_registry);
+    rpc_service.with_subscription_service(subscription_service_handle);
+    rpc_service.with_validator_role();
+
+    (
+        rpc_service.into_router().await,
+        locally_built_checkpoint_sender,
+    )
+}
+
+fn with_rpc_http_layers(router: axum::Router) -> axum::Router {
+    let layers = ServiceBuilder::new()
+        .map_request(|mut request: axum::http::Request<_>| {
+            if let Some(connect_info) = request.extensions().get::<rtd_http::ConnectInfo>() {
+                let axum_connect_info = axum::extract::ConnectInfo(connect_info.remote_addr);
+                request.extensions_mut().insert(axum_connect_info);
+            }
+            request
+        })
+        .layer(axum::middleware::from_fn(server_timing_middleware))
+        // Setup a permissive CORS policy
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_methods([http::Method::GET, http::Method::POST])
+                .allow_origin(tower_http::cors::Any)
+                .allow_headers(tower_http::cors::Any)
+                .expose_headers(tower_http::cors::Any),
+        );
+
+    router.layer(layers)
+}
+
+/// On top of rtd-http's hardened defaults (bounded concurrent streams;
+/// transport keepalives stay disabled by default), bound connection
+/// lifetime: GOAWAY at the configured age and force-close after the grace
+/// period. The hard close is the only server-side mechanism that reclaims
+/// streams wedged behind HTTP/2 flow-control windows that a stalled peer
+/// never reopens, and connection age also bounds how long a vanished peer
+/// can pin connection state, which keepalives would otherwise detect.
+fn rpc_server_config(config: &NodeConfig) -> rtd_http::Config {
+    let rpc_config = config.rpc().cloned().unwrap_or_default();
+    let mut server_config =
+        rtd_http::Config::default().max_connection_age_grace(rpc_config.max_connection_age_grace());
+    if let Some(age) = rpc_config.max_connection_age() {
+        server_config = server_config.max_connection_age(age);
+    }
+    server_config
 }
 
 /// Action to take with our deny-config network vote at a startup or epoch-change

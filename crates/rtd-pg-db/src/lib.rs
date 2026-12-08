@@ -66,10 +66,6 @@ pub struct DbArgs {
     #[arg(long)]
     /// Path to a custom CA certificate to use for server certificate verification.
     pub tls_ca_cert_path: Option<PathBuf>,
-
-    /// Internal generation stamped on every pooled Alt writer connection.
-    #[arg(skip)]
-    pub writer_epoch: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -234,53 +230,6 @@ impl Db {
         info!("Migrations complete.");
         Ok(finished_migrations)
     }
-
-    /// Read existing Diesel history without invoking MigrationHarness, whose
-    /// setup can create metadata even when no application migration is pending.
-    pub async fn require_current_migrations(
-        &self,
-        migrations: Option<&'static EmbeddedMigrations>,
-    ) -> anyhow::Result<()> {
-        let mut conn = self.connect().await?;
-        Self::require_current_migrations_on(&mut conn, migrations).await
-    }
-
-    /// Use the admission-lock session to close the check/promotion race without
-    /// allocating another runtime connection or advancing a writer epoch.
-    pub async fn require_current_migrations_on(
-        conn: &mut Connection<'_>,
-        migrations: Option<&'static EmbeddedMigrations>,
-    ) -> anyhow::Result<()> {
-        #[derive(diesel::QueryableByName)]
-        struct Applied {
-            #[diesel(sql_type = diesel::sql_types::Text)]
-            version: String,
-            #[diesel(sql_type = diesel::sql_types::Bool)]
-            public_schema: bool,
-        }
-        let expected: std::collections::BTreeSet<_> = merge_migrations(migrations)
-            .migrations()
-            .map_err(|e| anyhow!("Cannot inspect embedded migrations: {e}"))?
-            .iter()
-            .map(|m| m.name().version().to_string())
-            .collect();
-        let rows: Vec<Applied> = diesel::sql_query(
-            "SELECT version::text,current_schemas(false)::text[]=ARRAY['public'] AS public_schema FROM public.__diesel_schema_migrations ORDER BY version",
-        )
-        .load(conn)
-        .await
-        .map_err(|_| anyhow!("Schema history unavailable; run the explicit schema initializer"))?;
-        anyhow::ensure!(
-            rows.iter().all(|r| r.public_schema),
-            "Explicit public schema search path required; inherited schema overrides are not accepted"
-        );
-        let actual: std::collections::BTreeSet<_> = rows.into_iter().map(|r| r.version).collect();
-        anyhow::ensure!(
-            actual == expected,
-            "Schema migrations differ; ordinary startup cannot upgrade or downgrade the database"
-        );
-        Ok(())
-    }
 }
 
 impl<'m> CancelGuard<'m> {
@@ -310,7 +259,6 @@ impl Default for DbArgs {
             db_statement_timeout_ms: None,
             tls_verify_cert: false,
             tls_ca_cert_path: None,
-            writer_epoch: None,
         }
     }
 }
@@ -358,7 +306,6 @@ async fn pool(
     read_only: bool,
 ) -> anyhow::Result<Pool<AsyncPgConnectionWithId>> {
     let statement_timeout = args.statement_timeout();
-    let writer_epoch = args.writer_epoch;
 
     // Build TLS configuration once
     let tls_config = build_tls_config(args.tls_verify_cert, args.tls_ca_cert_path.clone())?;
@@ -373,13 +320,6 @@ async fn pool(
 
             if let Some(timeout) = statement_timeout {
                 diesel::sql_query(format!("SET statement_timeout = {}", timeout.as_millis()))
-                    .execute(&mut conn)
-                    .await
-                    .map_err(ConnectionError::CouldntSetupConfiguration)?;
-            }
-
-            if let Some(epoch) = writer_epoch {
-                diesel::sql_query(format!("SET rtd.alt_writer_epoch = {epoch}"))
                     .execute(&mut conn)
                     .await
                     .map_err(ConnectionError::CouldntSetupConfiguration)?;

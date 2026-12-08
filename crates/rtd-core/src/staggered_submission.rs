@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fastcrypto::hash::HashFunction;
@@ -48,6 +48,7 @@ use rtd_types::messages_consensus::ConsensusTransaction;
 use rtd_types::transaction::{Transaction, TransactionDataAPI as _, paid_proposer_count};
 use tracing::info;
 
+use crate::admission_queue::AdmissionQueueMetrics;
 use crate::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 
 /// Default delay between consecutive slots beyond the free slots. It exceeds the median
@@ -55,9 +56,6 @@ use crate::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 /// and the later copies are dropped. A shorter step would turn honest fan-out into
 /// duplicate copies.
 const DEFAULT_STAGGER_STEP: Duration = Duration::from_millis(400);
-/// Held (staggered) submissions may occupy at most `capacity / this` of the owner's
-/// pending-transaction capacity; see [`StaggerQuota`].
-const STAGGERED_HELD_QUOTA_DIVISOR: usize = 4;
 /// Share of total voting power, in basis points, that a transaction's proposer set
 /// covers: the leading slots of its stagger order whose cumulative stake first reaches
 /// this share may propose it (the free slots immediately, the rest after their hold);
@@ -158,12 +156,20 @@ const DEFAULT_SIGNAL_BANDS: [SignalBand; NUM_SIGNAL_BANDS] = [
 /// requires at least `min_excess_copies` in the window. On a quiet network the ratio
 /// has a small denominator, and this floor keeps that noise from turning staggering on.
 ///
+/// A window whose consensus commits hold fewer than `min_consensus_user_txns` user
+/// transactions, duplicates included, is a low-volume window. The signal does not escalate on a low-volume
+/// window, whatever its ratio, and it counts the window towards the exit dwell. This
+/// limits staggering to periods of high consensus load. Both floors are sums over the
+/// window, so one large commit passes them only if it carries a full window's worth of
+/// transactions.
+///
 /// Staggering suppresses the duplication that the window measures. The ratio therefore
 /// drops soon after activation even when the attack continues, and an exit ratio alone
-/// cannot keep the band active. The signal de-escalates only after the ratio stays
-/// below the active band's exit ratio for `exit_dwell_commits` consecutive commits.
-/// This wait is the exit dwell. The signal then drops to the highest band whose exit
-/// ratio the ratio still meets, or to off.
+/// cannot keep the band active. The signal de-escalates only after
+/// `exit_dwell_commits` consecutive commits, each with a ratio below the active band's
+/// exit ratio or a low-volume window. This wait is the exit dwell. The signal
+/// then drops to the highest band whose exit ratio the ratio still meets, or to off. A
+/// dwell that ends on a low-volume window drops it to off.
 ///
 /// The inputs come from the commit history and the protocol config, so all validators
 /// compute the same level. A restarted validator starts at level 0. It catches up
@@ -173,6 +179,9 @@ const DEFAULT_SIGNAL_BANDS: [SignalBand; NUM_SIGNAL_BANDS] = [
 pub struct SignalConfig {
     pub window_commits: usize,
     pub min_excess_copies: u64,
+    /// The window must hold this many user transactions, duplicates included. Like
+    /// `min_excess_copies`, it is a total over the window. Zero disables the check.
+    pub min_consensus_user_txns: u64,
     pub exit_dwell_commits: usize,
     /// The bands, weakest first. `assert_valid` checks the order.
     pub bands: [SignalBand; NUM_SIGNAL_BANDS],
@@ -184,6 +193,7 @@ impl Default for SignalConfig {
             window_commits: DEFAULT_SIGNAL_WINDOW_COMMITS,
             min_excess_copies: DEFAULT_SIGNAL_MIN_EXCESS_COPIES_PER_COMMIT
                 * DEFAULT_SIGNAL_WINDOW_COMMITS as u64,
+            min_consensus_user_txns: 0,
             exit_dwell_commits: DEFAULT_SIGNAL_EXIT_DWELL_COMMITS,
             bands: DEFAULT_SIGNAL_BANDS,
         }
@@ -202,7 +212,12 @@ impl SignalConfig {
         let min_excess_copies = config
             .staggered_submission_signal_min_excess_copies_per_commit_as_option()
             .map_or(defaults.min_excess_copies, |per_commit| {
-                per_commit * window_commits as u64
+                per_commit.saturating_mul(window_commits as u64)
+            });
+        let min_consensus_user_txns = config
+            .staggered_submission_signal_min_consensus_user_transactions_per_commit_as_option()
+            .map_or(defaults.min_consensus_user_txns, |per_commit| {
+                per_commit.saturating_mul(window_commits as u64)
             });
         let exit_dwell_commits = config
             .staggered_submission_signal_exit_dwell_commits_as_option()
@@ -236,6 +251,7 @@ impl SignalConfig {
         let signal_config = Self {
             window_commits,
             min_excess_copies,
+            min_consensus_user_txns,
             exit_dwell_commits,
             bands,
         };
@@ -292,6 +308,9 @@ pub struct CommitSignal {
     /// Commits spent at `previous_band`, including this one.
     pub commits_in_previous_band: u64,
     pub duplication_ratio: f64,
+    /// User transactions in the window, duplicates included, compared against
+    /// `min_consensus_user_txns`.
+    pub window_consensus_user_txns: u64,
 }
 
 impl CommitSignal {
@@ -315,7 +334,9 @@ pub struct StaggerParams {
     /// Upper bound on the delay before jitter: slots wrap around the `max_delay/step`
     /// firing steps (see `compute_delay`), so a submitter never waits longer than this
     /// plus half a step, regardless of committee size. Each signal transition sets it to
-    /// the active band's cap. It starts at band 1's cap, which `set_active(true)` uses.
+    /// the active band's cap, and a transition to off sets it back to band 1's cap. It
+    /// starts at band 1's cap, which `set_active(true)` and the inactive shadow
+    /// decisions use.
     pub max_delay: Duration,
 }
 
@@ -344,16 +365,41 @@ pub struct StaggeredSubmission {
     signal: Mutex<SignalState>,
 }
 
+/// Transaction counts of one commit, or their sum over the signal window.
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowCounts {
+    excess: u64,
+    unique: u64,
+    consensus_user_txns: u64,
+}
+
+impl WindowCounts {
+    fn add(&mut self, other: &Self) {
+        self.excess += other.excess;
+        self.unique += other.unique;
+        self.consensus_user_txns += other.consensus_user_txns;
+    }
+
+    /// Removes counts that `add` added earlier, so the fields cannot underflow.
+    fn sub(&mut self, other: &Self) {
+        self.excess -= other.excess;
+        self.unique -= other.unique;
+        self.consensus_user_txns -= other.consensus_user_txns;
+    }
+}
+
 /// State of the duplication signal. It is kept apart from `active` so that transitions
 /// are logged and counted even when the signal is not enabled.
 struct SignalState {
-    /// `(excess copies, unique user transactions)` for each commit in the window,
-    /// newest last.
-    window: VecDeque<(u64, u64)>,
+    /// The counts of each commit in the window, newest last.
+    window: VecDeque<WindowCounts>,
+    /// The sum of `window`. `record_commit` updates it as commits enter and leave the
+    /// window.
+    window_sum: WindowCounts,
     /// The signal level: 0 is off, and `b > 0` is `SignalConfig::bands[b - 1]`.
     band: usize,
-    /// Consecutive commits with the ratio below the active band's exit ratio. Any
-    /// commit at or above the exit ratio resets it, and so does every transition.
+    /// Consecutive commits with the ratio below the active band's exit ratio or with a
+    /// low-volume window. Any other commit resets it, and so does every transition.
     below_exit_commits: usize,
     /// Commits since the last transition.
     commits_in_band: u64,
@@ -368,6 +414,7 @@ impl StaggeredSubmission {
             enabled,
             signal: Mutex::new(SignalState {
                 window: VecDeque::new(),
+                window_sum: WindowCounts::default(),
                 band: 0,
                 below_exit_commits: 0,
                 commits_in_band: 0,
@@ -396,37 +443,62 @@ impl StaggeredSubmission {
 
     /// Adds one commit to the signal window and updates the signal level.
     /// `excess_copies` counts the copies of unrestricted transactions beyond their paid
-    /// allowance, and `unique_user_txns` counts the unique user transactions in the
-    /// commit. When the signal is enabled, a transition also sets staggering on or off
-    /// and sets the hold cap to the new band's.
+    /// allowance, `unique_user_txns` counts the unique user transactions in the commit,
+    /// and `consensus_user_txns` counts every user transaction in the commit, unique
+    /// transactions and duplicates of any kind. When the signal is enabled, a transition also sets
+    /// staggering on or off and sets the hold cap to the new band's.
     ///
     /// Under a sustained attack the signal still cycles, because staggering suppresses
     /// the duplication it measures. The ratio falls, the dwell runs out, and the signal
-    /// drops, usually to off. The copies that then get through escalate it again within
-    /// a few commits. The dwell sets how often this happens.
-    pub fn record_commit(&self, excess_copies: u64, unique_user_txns: u64) -> CommitSignal {
+    /// drops, usually to off. The copies that then get through escalate it again. The
+    /// dwell sets how often this happens. The volume floor behaves the same way:
+    /// staggering keeps duplicates out of commits, so a peak made of duplicates turns
+    /// into a low-volume window once staggering is on.
+    ///
+    /// Without `min_consensus_user_txns` the signal escalates again within a few commits. With it,
+    /// the window total must first climb back over `min_consensus_user_txns`, which takes a share of
+    /// a window that depends on how far the attack exceeds the floor. The copies in
+    /// those commits are not staggered.
+    pub fn record_commit(
+        &self,
+        excess_copies: u64,
+        unique_user_txns: u64,
+        consensus_user_txns: u64,
+    ) -> CommitSignal {
         let config = &self.config;
-        let mut signal = self.signal.lock();
+        let mut guard = self.signal.lock();
+        let signal = &mut *guard;
         signal.commits_in_band += 1;
-        signal.window.push_back((excess_copies, unique_user_txns));
+        let commit = WindowCounts {
+            excess: excess_copies,
+            unique: unique_user_txns,
+            consensus_user_txns,
+        };
+        signal.window.push_back(commit);
+        signal.window_sum.add(&commit);
         while signal.window.len() > config.window_commits {
-            signal.window.pop_front();
+            let oldest = signal.window.pop_front().expect("window is not empty");
+            signal.window_sum.sub(&oldest);
         }
-        let (excess, total) = signal
-            .window
-            .iter()
-            .fold((0u64, 0u64), |(excess, total), (e, t)| {
-                (excess + e, total + t)
-            });
+        let WindowCounts {
+            excess,
+            unique: total,
+            consensus_user_txns: window_consensus_user_txns,
+        } = signal.window_sum;
+        let low_volume = window_consensus_user_txns < config.min_consensus_user_txns;
         // First copies can leave the window while late copies keep arriving. A window
         // with no unique transactions uses a denominator of one so that the late copies
         // still count.
         let duplication_ratio = excess as f64 / total.max(1) as f64;
+        // A low-volume window counts as a ratio of zero for every band decision. Every
+        // exit ratio is positive, so such a window does not escalate, counts towards the
+        // exit dwell, and drops the signal to off when the dwell ends.
+        let band_ratio = if low_volume { 0.0 } else { duplication_ratio };
 
         let target_band = config
             .bands
             .iter()
-            .take_while(|band| duplication_ratio >= band.enter_ratio)
+            .take_while(|band| band_ratio >= band.enter_ratio)
             .count();
         let current_band = signal.band;
         // Leaving level 0 also requires `min_excess_copies`.
@@ -435,8 +507,7 @@ impl StaggeredSubmission {
         // De-escalation drops to the highest band whose exit ratio the ratio still meets,
         // not one band down. Dropping one band at a time would make a collapsed ratio
         // wait out a second dwell in a lower band.
-        let below_exit =
-            current_band > 0 && duplication_ratio < config.bands[current_band - 1].exit_ratio;
+        let below_exit = current_band > 0 && band_ratio < config.bands[current_band - 1].exit_ratio;
         signal.below_exit_commits = if below_exit {
             signal.below_exit_commits + 1
         } else {
@@ -449,7 +520,7 @@ impl StaggeredSubmission {
             config
                 .bands
                 .iter()
-                .take_while(|band| duplication_ratio >= band.exit_ratio)
+                .take_while(|band| band_ratio >= band.exit_ratio)
                 .count()
                 .min(current_band - 1)
         } else {
@@ -472,15 +543,22 @@ impl StaggeredSubmission {
                     // Set the cap before activating so that no submission uses the
                     // previous band's cap.
                     self.params.write().max_delay = config.bands[band - 1].max_delay;
+                    self.set_active(true);
+                } else {
+                    // Deactivate before resetting the cap so that no active submission
+                    // uses band 1's cap.
+                    self.set_active(false);
+                    self.params.write().max_delay = config.bands[0].max_delay;
                 }
-                self.set_active(band > 0);
             }
             info!(
                 "Duplication signal moved to {} (from {}): window duplication ratio \
                  {duplication_ratio:.4} ({excess} excess copies over {total} unique user \
-                 transactions in the window){}",
+                 transactions), {window_consensus_user_txns} user transactions in the window \
+                 against a floor of {}{}",
                 signal_band_label(band),
                 signal_band_label(current_band),
+                config.min_consensus_user_txns,
                 if self.enabled {
                     ""
                 } else {
@@ -493,6 +571,7 @@ impl StaggeredSubmission {
             previous_band: current_band,
             commits_in_previous_band,
             duplication_ratio,
+            window_consensus_user_txns,
         }
     }
 
@@ -501,14 +580,15 @@ impl StaggeredSubmission {
         *self.params.write() = params;
     }
 
-    /// Returns `(transition, duplication_ratio)` from `record_commit`.
+    /// Calls `record_commit` for a commit whose only transactions are its unique
+    /// transactions and its excess copies.
     #[cfg(test)]
-    fn record_commit_pair(
-        &self,
-        excess_copies: u64,
-        unique_user_txns: u64,
-    ) -> (Option<usize>, f64) {
-        self.record_commit(excess_copies, unique_user_txns).pair()
+    fn record(&self, excess_copies: u64, unique_user_txns: u64) -> CommitSignal {
+        self.record_commit(
+            excess_copies,
+            unique_user_txns,
+            excess_copies + unique_user_txns,
+        )
     }
 
     /// What this validator does with a group of user transactions — a single transaction
@@ -608,21 +688,30 @@ impl StaggerDecision {
 }
 
 /// The transaction pool's admission gate for staggered (held) submissions, created with
-/// the pool's capacity and metrics so slot requests carry no limits or metrics. The
+/// the pool's capacities and metrics so slot requests carry no limits or metrics. The
 /// stagger policy itself (mode, schedule) stays on the per-epoch [`StaggeredSubmission`]
 /// in the epoch store.
 ///
 /// Held submissions are not drained until their delay elapses, so without the quota
-/// (`max_pending_transactions / STAGGERED_HELD_QUOTA_DIVISOR`), sustained
-/// no-proposer-list inflow at up to `max_delay` of dwell each could fill the pool's
-/// capacity and crowd out restricted traffic. At the quota the caller gets a retriable
-/// overload error instead — which also steers the client to retry against another
-/// validator, plausibly one of the transaction's free-slot validators.
+/// (`held_quota_percent` of `max_pending_transactions` entries and, when the pool has a
+/// byte capacity, the same share of its bytes), sustained no-proposer-list inflow
+/// at up to `max_delay` of dwell each could fill the pool's capacity and crowd out
+/// restricted traffic. At either quota the caller gets the retriable
+/// `StaggeredSubmissionHoldQuotaFull` error instead, and the client retries against
+/// another validator, plausibly one of the transaction's free-slot validators.
 pub struct StaggerQuota {
     quota: usize,
     held: Arc<AtomicUsize>,
+    /// The quota on the serialized bytes of held entries, set when the pool has a byte
+    /// capacity.
+    byte_quota: Option<u64>,
+    held_bytes: Arc<AtomicU64>,
     /// Kept in lockstep with `held` for observability.
     metric: IntGauge,
+    /// Kept in lockstep with `held_bytes` for observability.
+    bytes_metric: IntGauge,
+    /// Held submissions refused at a quota, labeled by the quota that refused them.
+    quota_rejected_metric: IntCounterVec,
     /// Submissions rejected because this validator is outside the proposer set.
     rejected_metric: IntCounter,
     /// Dry-run records while staggering is inactive: the decision it would have made
@@ -634,29 +723,45 @@ pub struct StaggerQuota {
 impl StaggerQuota {
     pub fn new(
         max_pending_transactions: usize,
-        held_metric: IntGauge,
-        rejected_metric: IntCounter,
-        shadow_decisions_metric: IntCounterVec,
-        shadow_delay_metric: Histogram,
+        max_pending_bytes: Option<u64>,
+        held_quota_percent: u8,
+        metrics: &AdmissionQueueMetrics,
     ) -> Self {
+        assert!(
+            (1..=100).contains(&held_quota_percent),
+            "staggered held quota percent must be between 1 and 100, got {held_quota_percent}"
+        );
+        let percent = u128::from(held_quota_percent);
         Self {
-            quota: (max_pending_transactions / STAGGERED_HELD_QUOTA_DIVISOR).max(1),
+            quota: ((max_pending_transactions as u128 * percent / 100) as usize).max(1),
             held: Arc::new(AtomicUsize::new(0)),
-            metric: held_metric,
-            rejected_metric,
-            shadow_decisions_metric,
-            shadow_delay_metric,
+            byte_quota: max_pending_bytes
+                .map(|bytes| ((u128::from(bytes) * percent / 100) as u64).max(1)),
+            held_bytes: Arc::new(AtomicU64::new(0)),
+            metric: metrics.pool_staggered_held.clone(),
+            bytes_metric: metrics.pool_staggered_held_bytes.clone(),
+            quota_rejected_metric: metrics.pool_staggered_quota_rejected.clone(),
+            rejected_metric: metrics.pool_staggered_rejected.clone(),
+            shadow_decisions_metric: metrics.pool_stagger_shadow_decisions.clone(),
+            shadow_delay_metric: metrics.pool_stagger_shadow_delay.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn byte_quota(&self) -> Option<u64> {
+        self.byte_quota
     }
 
     /// Like [`StaggeredSubmission::submission_delay`], but also registers the hold
     /// against the quota and returns it as a [`StaggeredSlot`] carrying the
-    /// eligibility time. A submission outside the proposer set is rejected before it
-    /// touches the quota.
+    /// eligibility time. `bytes` is the submission's serialized size, which the hold
+    /// counts against the byte quota. A submission outside the proposer set is
+    /// rejected before it touches the quota.
     pub fn submission_slot(
         &self,
         txs: &[&Transaction],
         epoch_store: &AuthorityPerEpochStore,
+        bytes: u64,
     ) -> RtdResult<Option<StaggeredSlot>> {
         let staggered = epoch_store.staggered_submission();
         if !staggered.is_active() {
@@ -678,6 +783,14 @@ impl StaggerQuota {
                 return Err(RtdErrorKind::StaggeredSubmissionNotProposer.into());
             }
         };
+        self.hold(delay, bytes).map(Some)
+    }
+
+    /// Registers a hold of `bytes` against both quotas. The byte total is checked
+    /// before the hold is added, so one hold can take it above the byte quota by at
+    /// most its own size. A held submission of any valid size is therefore admitted
+    /// while the byte quota has room.
+    fn hold(&self, delay: Duration, bytes: u64) -> RtdResult<StaggeredSlot> {
         if self
             .held
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
@@ -685,19 +798,38 @@ impl StaggerQuota {
             })
             .is_err()
         {
-            return Err(RtdErrorKind::ValidatorOverloadedRetryAfter {
-                retry_after_secs: 1,
-            }
-            .into());
+            self.quota_rejected_metric
+                .with_label_values(&["entries"])
+                .inc();
+            return Err(RtdErrorKind::StaggeredSubmissionHoldQuotaFull.into());
+        }
+        if self
+            .held_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                self.byte_quota
+                    .is_none_or(|quota| held < quota)
+                    .then_some(held + bytes)
+            })
+            .is_err()
+        {
+            self.held.fetch_sub(1, Ordering::Relaxed);
+            self.quota_rejected_metric
+                .with_label_values(&["bytes"])
+                .inc();
+            return Err(RtdErrorKind::StaggeredSubmissionHoldQuotaFull.into());
         }
         self.metric.inc();
-        Ok(Some(StaggeredSlot {
+        self.bytes_metric.add(bytes as i64);
+        Ok(StaggeredSlot {
             delay,
             eligible_at: Instant::now() + delay,
+            bytes,
             held: self.held.clone(),
+            held_bytes: self.held_bytes.clone(),
             metric: self.metric.clone(),
+            bytes_metric: self.bytes_metric.clone(),
             released: false,
-        }))
+        })
     }
 }
 
@@ -712,8 +844,12 @@ impl StaggerQuota {
 pub struct StaggeredSlot {
     delay: Duration,
     eligible_at: Instant,
+    /// The serialized bytes the hold counts against the byte quota.
+    bytes: u64,
     held: Arc<AtomicUsize>,
+    held_bytes: Arc<AtomicU64>,
     metric: IntGauge,
+    bytes_metric: IntGauge,
     released: bool,
 }
 
@@ -738,13 +874,21 @@ impl StaggeredSlot {
         debug_assert!(self.released, "staggered slot rearmed while armed");
         self.released = false;
         self.held.fetch_add(1, Ordering::Relaxed);
+        self.held_bytes.fetch_add(self.bytes, Ordering::Relaxed);
         self.metric.inc();
+        self.bytes_metric.add(self.bytes as i64);
     }
 
     fn dec(&self) {
         let previous = self.held.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(previous > 0, "staggered held count underflow");
+        let previous_bytes = self.held_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        debug_assert!(
+            previous_bytes >= self.bytes,
+            "staggered held bytes underflow"
+        );
         self.metric.dec();
+        self.bytes_metric.sub(self.bytes as i64);
     }
 }
 
@@ -852,7 +996,7 @@ pub(crate) fn stagger_order(seed: &[u8; 32], committee: &Committee) -> Vec<Autho
 
 /// This validator's slot in the [`stagger_order`] permutation.
 #[cfg(test)]
-fn stagger_slot(seed: &[u8; 32], committee: &Committee, own_index: u32) -> u64 {
+pub(crate) fn stagger_slot(seed: &[u8; 32], committee: &Committee, own_index: u32) -> u64 {
     slot_in_order(&stagger_order(seed, committee), committee, own_index)
 }
 
@@ -907,8 +1051,19 @@ mod tests {
         SignalConfig {
             window_commits: TEST_SIGNAL_WINDOW_COMMITS,
             min_excess_copies: TEST_SIGNAL_MIN_EXCESS_COPIES,
+            min_consensus_user_txns: 0,
             exit_dwell_commits: TEST_SIGNAL_EXIT_DWELL_COMMITS,
             bands: TEST_SIGNAL_BANDS,
+        }
+    }
+
+    /// The volume floor is 100 user transactions per window commit.
+    const TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS: u64 = 100 * TEST_SIGNAL_WINDOW_COMMITS as u64;
+
+    fn test_signal_config_with_volume_floor() -> SignalConfig {
+        SignalConfig {
+            min_consensus_user_txns: TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS,
+            ..test_signal_config()
         }
     }
 
@@ -982,6 +1137,11 @@ mod tests {
                 * latest.staggered_submission_signal_window_commits()
         );
         assert_eq!(
+            config.min_consensus_user_txns,
+            latest.staggered_submission_signal_min_consensus_user_transactions_per_commit()
+                * latest.staggered_submission_signal_window_commits()
+        );
+        assert_eq!(
             config.exit_dwell_commits,
             latest.staggered_submission_signal_exit_dwell_commits() as usize
         );
@@ -1004,6 +1164,20 @@ mod tests {
         assert_eq!(config.bands[0].max_delay, DEFAULT_SIGNAL_BANDS[0].max_delay);
         assert_eq!(config.bands[1].max_delay, DEFAULT_SIGNAL_BANDS[1].max_delay);
 
+        // Version 143 has the thresholds of version 140, which equal the defaults, and
+        // no volume floor.
+        let no_floor = ProtocolConfig::get_for_version(ProtocolVersion::new(143), Chain::Mainnet);
+        assert!(
+            no_floor
+                .staggered_submission_signal_window_commits_as_option()
+                .is_some()
+        );
+        assert_eq!(
+            SignalConfig::from_protocol_config(&no_floor),
+            SignalConfig::default()
+        );
+        assert_eq!(SignalConfig::default().min_consensus_user_txns, 0);
+
         // A version without the values falls back to the defaults.
         let older = ProtocolConfig::get_for_version(ProtocolVersion::new(139), Chain::Mainnet);
         assert!(
@@ -1020,7 +1194,7 @@ mod tests {
     #[test]
     fn record_commit_reports_the_dwell_of_the_band_left() {
         let staggered = StaggeredSubmission::new(test_signal_config(), true);
-        let first = staggered.record_commit(1000, 2000);
+        let first = staggered.record(1000, 2000);
         assert_eq!(first.transition, Some(2));
         assert_eq!(first.previous_band, 0);
         assert_eq!(first.commits_in_previous_band, 1);
@@ -1029,7 +1203,7 @@ mod tests {
         let mut recorded_in_band2 = 0;
         let mut left = None;
         for _ in 0..=TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
-            let outcome = staggered.record_commit(0, 100);
+            let outcome = staggered.record(0, 100);
             recorded_in_band2 += 1;
             assert_eq!(outcome.previous_band, 2);
             if outcome.transition.is_some() {
@@ -1303,12 +1477,12 @@ mod tests {
         #[test]
         fn duplication_ratio_tracks_the_window() {
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(10, 100).duplication_ratio, 0.1);
-            assert_eq!(staggered.record_commit(0, 100).duplication_ratio, 0.05);
+            assert_eq!(staggered.record(10, 100).duplication_ratio, 0.1);
+            assert_eq!(staggered.record(0, 100).duplication_ratio, 0.05);
             // A full window of quiet commits removes the spike.
             let mut ratio = f64::NAN;
             for _ in 0..TEST_SIGNAL_WINDOW_COMMITS {
-                ratio = staggered.record_commit(0, 100).duplication_ratio;
+                ratio = staggered.record(0, 100).duplication_ratio;
             }
             assert_eq!(ratio, 0.0);
         }
@@ -1316,21 +1490,21 @@ mod tests {
         #[tokio::test]
         async fn late_copies_activate_without_new_unique_transactions() {
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            staggered.record_commit(0, 1);
+            staggered.record(0, 1);
             for _ in 0..TEST_SIGNAL_WINDOW_COMMITS {
-                assert_eq!(staggered.record_commit(0, 0).pair(), (None, 0.0));
+                assert_eq!(staggered.record(0, 0).pair(), (None, 0.0));
             }
 
             // `min_excess_copies` still applies when the ratio is large.
             assert_eq!(
                 staggered
-                    .record_commit(TEST_SIGNAL_MIN_EXCESS_COPIES - 1, 0)
+                    .record(TEST_SIGNAL_MIN_EXCESS_COPIES - 1, 0)
                     .pair(),
                 (None, (TEST_SIGNAL_MIN_EXCESS_COPIES - 1) as f64),
             );
             assert!(!staggered.is_active());
             assert_eq!(
-                staggered.record_commit(1, 0).pair(),
+                staggered.record(1, 0).pair(),
                 (Some(2), TEST_SIGNAL_MIN_EXCESS_COPIES as f64),
             );
             assert!(staggered.is_active());
@@ -1344,20 +1518,20 @@ mod tests {
         fn burst_escalates_to_the_matching_band() {
             // A 7% burst enters band 1.
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(700, 10000).transition, Some(1));
+            assert_eq!(staggered.record(700, 10000).transition, Some(1));
             assert!(staggered.is_active());
             // A 50% burst enters band 2 directly.
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(1000, 2000).transition, Some(2));
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
             assert!(staggered.is_active());
         }
 
         #[test]
         fn escalates_further_as_the_ratio_climbs() {
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(700, 10000).transition, Some(1));
+            assert_eq!(staggered.record(700, 10000).transition, Some(1));
             // More copies in band 1 push the ratio over band 2's enter ratio.
-            assert_eq!(staggered.record_commit(3000, 1000).transition, Some(2));
+            assert_eq!(staggered.record(3000, 1000).transition, Some(2));
             assert!(staggered.is_active());
         }
 
@@ -1368,7 +1542,7 @@ mod tests {
                 staggered.params.read().max_delay,
                 TEST_SIGNAL_BANDS[0].max_delay
             );
-            assert_eq!(staggered.record_commit(1000, 2000).transition, Some(2));
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
             assert_eq!(
                 staggered.params.read().max_delay,
                 TEST_SIGNAL_BANDS[1].max_delay
@@ -1377,13 +1551,32 @@ mod tests {
             // signal moves to band 1 and lowers the cap.
             let mut transitions = Vec::new();
             for _ in 0..TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
-                transitions.extend(staggered.record_commit(4, 100).transition);
+                transitions.extend(staggered.record(4, 100).transition);
                 if !transitions.is_empty() {
                     break;
                 }
             }
             assert_eq!(transitions, vec![1]);
             assert!(staggered.is_active());
+            assert_eq!(
+                staggered.params.read().max_delay,
+                TEST_SIGNAL_BANDS[0].max_delay
+            );
+        }
+
+        #[test]
+        fn transition_to_off_resets_the_max_delay_to_band_one() {
+            let staggered = StaggeredSubmission::new(test_signal_config(), true);
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
+            let mut transitions = Vec::new();
+            for _ in 0..TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
+                transitions.extend(staggered.record(0, 100).transition);
+                if !transitions.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(transitions, vec![0]);
+            assert!(!staggered.is_active());
             assert_eq!(
                 staggered.params.read().max_delay,
                 TEST_SIGNAL_BANDS[0].max_delay
@@ -1419,7 +1612,7 @@ mod tests {
             // At 4% per commit the excess copies pass `min_excess_copies`, but the
             // ratio stays below band 1.
             for _ in 0..30 {
-                assert_eq!(staggered.record_commit(40, 1000).transition, None);
+                assert_eq!(staggered.record(40, 1000).transition, None);
             }
             assert!(!staggered.is_active());
         }
@@ -1430,35 +1623,197 @@ mod tests {
             // The ratio is 20%, with two excess copies per commit. The signal waits
             // until a full window reaches `min_excess_copies` and then enters band 2.
             for _ in 0..TEST_SIGNAL_WINDOW_COMMITS - 1 {
-                assert_eq!(staggered.record_commit(2, 10).transition, None);
+                assert_eq!(staggered.record(2, 10).transition, None);
                 assert!(!staggered.is_active());
             }
-            assert_eq!(staggered.record_commit(2, 10).transition, Some(2));
+            assert_eq!(staggered.record(2, 10).transition, Some(2));
+        }
+
+        #[test]
+        fn low_volume_window_does_not_activate() {
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            // Each commit has 60 excess copies over 30 unique transactions. That passes
+            // `min_excess_copies` and band 2's ratio, with 90 user transactions per commit.
+            for _ in 0..2 * TEST_SIGNAL_WINDOW_COMMITS {
+                assert_eq!(staggered.record(60, 30).pair(), (None, 2.0));
+            }
+            assert!(!staggered.is_active());
+            assert_eq!(staggered.signal_band(), 0);
+        }
+
+        #[test]
+        fn volume_floor_counts_unique_transactions_and_every_duplicate() {
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            // 90 user transactions per commit are excess or unique. Another 10 are paid or
+            // restricted duplicates, which reach the floor once the window is full.
+            for _ in 0..TEST_SIGNAL_WINDOW_COMMITS - 1 {
+                assert_eq!(staggered.record_commit(60, 30, 100).transition, None);
+            }
+            assert_eq!(staggered.record_commit(60, 30, 100).transition, Some(2));
+            assert!(staggered.is_active());
+        }
+
+        #[test]
+        fn volume_floor_is_a_window_total() {
+            // One commit that carries a full window's worth of user transactions passes the
+            // floor.
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            let unique = TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS / 3;
+            assert_eq!(
+                staggered
+                    .record_commit(
+                        TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS - unique,
+                        unique,
+                        TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS
+                    )
+                    .transition,
+                Some(2)
+            );
+            // One transaction fewer does not.
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            assert_eq!(
+                staggered
+                    .record_commit(
+                        TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS - unique - 1,
+                        unique,
+                        TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS - 1
+                    )
+                    .transition,
+                None
+            );
+        }
+
+        /// A commit that enters band 2 at a 200% ratio and carries three windows' worth
+        /// of user transactions.
+        fn enter_band2_with_burst(staggered: &StaggeredSubmission) {
+            let outcome = staggered.record_commit(
+                2 * TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS,
+                TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS,
+                3 * TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS,
+            );
+            assert_eq!(outcome.transition, Some(2));
+        }
+
+        /// Commits at a 200% ratio and 90 user transactions each that it takes to turn band 2 off,
+        /// starting right after a burst. The burst keeps the window above the floor
+        /// until it leaves the window. The dwell runs from that commit.
+        const LOW_VOLUME_COMMITS_TO_OFF: usize =
+            TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS - 1;
+
+        #[test]
+        fn low_volume_turns_the_signal_off_after_the_dwell() {
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            enter_band2_with_burst(&staggered);
+            // The ratio stays at 200%, above every exit ratio. Only the volume is low.
+            for _ in 0..LOW_VOLUME_COMMITS_TO_OFF - 1 {
+                assert_eq!(staggered.record(60, 30).pair(), (None, 2.0));
+                assert!(staggered.is_active());
+            }
+            // The signal drops from band 2 straight to off.
+            assert_eq!(staggered.record(60, 30).pair(), (Some(0), 2.0));
+            assert!(!staggered.is_active());
+            // The same traffic does not turn the signal back on.
+            for _ in 0..2 * TEST_SIGNAL_WINDOW_COMMITS {
+                assert_eq!(staggered.record(60, 30).transition, None);
+            }
+        }
+
+        #[test]
+        fn volume_dip_shorter_than_the_dwell_keeps_the_band() {
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            enter_band2_with_burst(&staggered);
+            for _ in 0..LOW_VOLUME_COMMITS_TO_OFF - 1 {
+                assert_eq!(staggered.record(60, 30).transition, None);
+            }
+            // One commit before the dwell ends, a commit lifts the window over the
+            // floor again. The dwell restarts.
+            assert_eq!(
+                staggered
+                    .record_commit(
+                        2 * TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS,
+                        TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS,
+                        3 * TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS
+                    )
+                    .transition,
+                None
+            );
+            for _ in 0..LOW_VOLUME_COMMITS_TO_OFF - 1 {
+                assert_eq!(staggered.record(60, 30).transition, None);
+            }
+            assert_eq!(staggered.signal_band(), 2);
+            assert_eq!(staggered.record(60, 30).transition, Some(0));
+        }
+
+        #[test]
+        fn dwell_that_ends_above_the_floor_follows_the_exit_ratios() {
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            enter_band2_with_burst(&staggered);
+            for _ in 0..LOW_VOLUME_COMMITS_TO_OFF - 1 {
+                assert_eq!(staggered.record(60, 30).transition, None);
+            }
+            // The window holds 299 low-volume commits: 17,940 excess copies over 8,970
+            // unique transactions. The last commit of the dwell brings 170,430 unique
+            // transactions without duplicates. The window is then over the floor, and
+            // the ratio is 10%, below band 2's exit ratio and above band 1's. The signal
+            // moves to band 1, not to off.
+            assert_eq!(
+                staggered.record_commit(0, 170_430, 170_430).pair(),
+                (Some(1), 0.1)
+            );
+            assert!(staggered.is_active());
+        }
+
+        #[test]
+        fn low_volume_window_does_not_escalate_an_active_band() {
+            let staggered = StaggeredSubmission::new(test_signal_config_with_volume_floor(), true);
+            // A 7% burst with enough volume enters band 1.
+            assert_eq!(
+                staggered
+                    .record_commit(
+                        7 * TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS / 100,
+                        TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS,
+                        2 * TEST_SIGNAL_MIN_CONSENSUS_USER_TXNS
+                    )
+                    .transition,
+                Some(1)
+            );
+            // Commits without duplicates move the burst out of the window.
+            for _ in 0..TEST_SIGNAL_WINDOW_COMMITS {
+                assert_eq!(staggered.record(0, 30).transition, None);
+            }
+            // The ratio then climbs to 200% at low volume. The signal does not move to
+            // band 2. It turns off when the dwell ends.
+            let mut transitions = Vec::new();
+            for _ in 0..TEST_SIGNAL_EXIT_DWELL_COMMITS {
+                transitions.extend(staggered.record(60, 30).transition);
+                assert!(staggered.signal_band() <= 1);
+            }
+            assert_eq!(transitions, vec![0]);
         }
 
         #[test]
         fn old_spikes_slide_out_of_window() {
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
             // 500 excess copies at 50% stay below `min_excess_copies`.
-            assert_eq!(staggered.record_commit(500, 1000).transition, None);
+            assert_eq!(staggered.record(500, 1000).transition, None);
             // After a full window of quiet commits, a second spike does not add to
             // the first.
             for _ in 0..TEST_SIGNAL_WINDOW_COMMITS {
-                assert_eq!(staggered.record_commit(0, 100).transition, None);
+                assert_eq!(staggered.record(0, 100).transition, None);
             }
-            assert_eq!(staggered.record_commit(500, 1000).transition, None);
+            assert_eq!(staggered.record(500, 1000).transition, None);
             assert!(!staggered.is_active());
         }
 
         #[test]
         fn deescalates_straight_to_off_once_quiet_traffic_dilutes_the_spike() {
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(1000, 2000).transition, Some(2));
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
             // Quiet traffic brings the ratio to zero. After the dwell the signal drops
             // from band 2 straight to off, without visiting band 1.
             let mut transitions = Vec::new();
             for _ in 0..=TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
-                transitions.extend(staggered.record_commit(0, 100).transition);
+                transitions.extend(staggered.record(0, 100).transition);
                 assert_eq!(staggered.is_active(), transitions.is_empty());
             }
             assert_eq!(transitions, vec![0]);
@@ -1467,23 +1822,23 @@ mod tests {
         #[test]
         fn threshold_gaps_hold_the_band_between_exit_and_enter() {
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(1000, 2000).transition, Some(2));
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
             // A steady 4% lies between band 1's exit and enter ratios. The signal
             // moves to band 1 and stays there.
             let mut transitions = Vec::new();
             for _ in 0..2 * TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
-                transitions.extend(staggered.record_commit(4, 100).transition);
+                transitions.extend(staggered.record(4, 100).transition);
                 assert!(staggered.is_active());
             }
             assert_eq!(transitions, vec![1]);
             // After 2% turns the signal off, 4% does not turn it back on.
             let mut transitions = Vec::new();
             for _ in 0..TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
-                transitions.extend(staggered.record_commit(2, 100).transition);
+                transitions.extend(staggered.record(2, 100).transition);
             }
             assert_eq!(transitions, vec![0]);
             for _ in 0..2 * TEST_SIGNAL_WINDOW_COMMITS {
-                assert_eq!(staggered.record_commit(4, 100).transition, None);
+                assert_eq!(staggered.record(4, 100).transition, None);
                 assert!(!staggered.is_active());
             }
         }
@@ -1493,15 +1848,15 @@ mod tests {
             // A steady 17% lies between band 2's exit and enter ratios. It keeps
             // band 2 active.
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(1000, 2000).transition, Some(2));
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
             for _ in 0..2 * TEST_SIGNAL_WINDOW_COMMITS {
-                assert_eq!(staggered.record_commit(17, 100).transition, None);
+                assert_eq!(staggered.record(17, 100).transition, None);
             }
             // It also does not move band 1 up to band 2.
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(700, 10000).transition, Some(1));
+            assert_eq!(staggered.record(700, 10000).transition, Some(1));
             for _ in 0..2 * TEST_SIGNAL_WINDOW_COMMITS {
-                assert_eq!(staggered.record_commit(17, 100).transition, None);
+                assert_eq!(staggered.record(17, 100).transition, None);
             }
         }
 
@@ -1509,7 +1864,7 @@ mod tests {
         fn dry_run_tracks_transitions_without_flipping_staggering() {
             let staggered = StaggeredSubmission::new(test_signal_config(), false);
             // A disabled signal reports transitions.
-            assert_eq!(staggered.record_commit(1000, 2000).transition, Some(2));
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
             // Staggering and its hold cap do not change.
             assert!(!staggered.is_active());
             assert_eq!(
@@ -1519,7 +1874,7 @@ mod tests {
             // De-escalation is also reported without changing staggering.
             let mut transitions = Vec::new();
             for _ in 0..=TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
-                transitions.extend(staggered.record_commit(0, 100).transition);
+                transitions.extend(staggered.record(0, 100).transition);
                 assert!(!staggered.is_active());
             }
             assert_eq!(transitions, vec![0]);
@@ -1532,14 +1887,14 @@ mod tests {
         #[test]
         fn exit_dwell_absorbs_transient_dips() {
             let staggered = StaggeredSubmission::new(test_signal_config(), true);
-            assert_eq!(staggered.record_commit(1000, 2000).transition, Some(2));
+            assert_eq!(staggered.record(1000, 2000).transition, Some(2));
             let exit_ratio = TEST_SIGNAL_BANDS[1].exit_ratio;
 
             // Quiet traffic takes the ratio below band 2's exit ratio. The band stays
             // active for half the dwell.
             let mut below_exit = 0;
             while below_exit < TEST_SIGNAL_EXIT_DWELL_COMMITS / 2 {
-                let (transition, ratio) = staggered.record_commit_pair(0, 100);
+                let (transition, ratio) = staggered.record(0, 100).pair();
                 assert_eq!(transition, None);
                 if ratio < exit_ratio {
                     below_exit += 1;
@@ -1547,14 +1902,14 @@ mod tests {
             }
             // One heavy commit lifts the ratio above the exit ratio and restarts the
             // dwell.
-            let (transition, ratio) = staggered.record_commit_pair(10_000, 100);
+            let (transition, ratio) = staggered.record(10_000, 100).pair();
             assert_eq!(transition, None);
             assert!(ratio >= exit_ratio);
             assert_eq!(staggered.signal_band(), 2);
 
             let mut below_exit = 0;
             loop {
-                let (transition, ratio) = staggered.record_commit_pair(0, 100);
+                let (transition, ratio) = staggered.record(0, 100).pair();
                 if ratio < exit_ratio {
                     below_exit += 1;
                 }
@@ -1576,7 +1931,7 @@ mod tests {
             // The signal starts at off, so quiet commits cause no transition and the
             // manual setting stays.
             for _ in 0..50 {
-                assert_eq!(staggered.record_commit(0, 100).transition, None);
+                assert_eq!(staggered.record(0, 100).transition, None);
             }
             assert!(staggered.is_active());
         }
@@ -1635,6 +1990,107 @@ mod tests {
             stagger_seed(&[id], &[&digest], 6),
         );
     }
+
+    fn test_quota(
+        max_pending_transactions: usize,
+        max_pending_bytes: Option<u64>,
+        metrics: &AdmissionQueueMetrics,
+    ) -> StaggerQuota {
+        StaggerQuota::new(max_pending_transactions, max_pending_bytes, 50, metrics)
+    }
+
+    /// Returns the held count and bytes, and checks that both gauges match them.
+    fn held(quota: &StaggerQuota) -> (usize, u64) {
+        let held = quota.held.load(Ordering::Relaxed);
+        let held_bytes = quota.held_bytes.load(Ordering::Relaxed);
+        assert_eq!(quota.metric.get(), held as i64);
+        assert_eq!(quota.bytes_metric.get(), held_bytes as i64);
+        (held, held_bytes)
+    }
+
+    fn quota_rejections(metrics: &AdmissionQueueMetrics, quota: &str) -> u64 {
+        metrics
+            .pool_staggered_quota_rejected
+            .with_label_values(&[quota])
+            .get()
+    }
+
+    #[test]
+    fn held_byte_quota_bounds_held_bytes() {
+        let metrics = AdmissionQueueMetrics::new_for_tests();
+        // The quotas are half the capacities: 25 entries and 100 bytes.
+        let quota = test_quota(50, Some(200), &metrics);
+        let delay = Duration::from_secs(1);
+
+        let first = quota.hold(delay, 60).unwrap();
+        let mut second = quota.hold(delay, 60).unwrap();
+        assert_eq!(held(&quota), (2, 120));
+
+        // The byte quota is full, so a further hold is refused and leaves both totals
+        // unchanged.
+        assert!(matches!(
+            quota.hold(delay, 1).err().unwrap().as_inner(),
+            RtdErrorKind::StaggeredSubmissionHoldQuotaFull
+        ));
+        assert_eq!(held(&quota), (2, 120));
+        assert_eq!(quota_rejections(&metrics, "bytes"), 1);
+        assert_eq!(quota_rejections(&metrics, "entries"), 0);
+
+        // Dropping a hold frees its bytes.
+        drop(first);
+        let third = quota.hold(delay, 60).unwrap();
+        assert_eq!(held(&quota), (2, 120));
+
+        // Consumption into a proposal frees the bytes, and a requeue charges them again.
+        second.release();
+        assert_eq!(held(&quota), (1, 60));
+        second.rearm();
+        assert_eq!(held(&quota), (2, 120));
+
+        drop(second);
+        drop(third);
+        assert_eq!(held(&quota), (0, 0));
+    }
+
+    #[test]
+    fn held_quota_percent_scales_both_quotas() {
+        let metrics = AdmissionQueueMetrics::new_for_tests();
+        let full = StaggerQuota::new(20_000, Some(1 << 28), 100, &metrics);
+        assert_eq!(full.quota, 20_000);
+        assert_eq!(full.byte_quota(), Some(1 << 28));
+        let quarter = StaggerQuota::new(20_000, Some(1 << 28), 25, &metrics);
+        assert_eq!(quarter.quota, 5_000);
+        assert_eq!(quarter.byte_quota(), Some(1 << 26));
+        // A small capacity still admits one hold.
+        let tiny = StaggerQuota::new(1, Some(1), 1, &metrics);
+        assert_eq!(tiny.quota, 1);
+        assert_eq!(tiny.byte_quota(), Some(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "between 1 and 100")]
+    fn held_quota_percent_above_100_is_rejected() {
+        StaggerQuota::new(10, None, 101, &AdmissionQueueMetrics::new_for_tests());
+    }
+
+    #[test]
+    fn without_a_byte_capacity_only_the_entry_quota_binds() {
+        let metrics = AdmissionQueueMetrics::new_for_tests();
+        // The entry quota is 4 / 2 = 2 holds.
+        let quota = test_quota(4, None, &metrics);
+        let delay = Duration::from_secs(1);
+        let first = quota.hold(delay, 1 << 30).unwrap();
+        let second = quota.hold(delay, 1 << 30).unwrap();
+        assert!(matches!(
+            quota.hold(delay, 1).err().unwrap().as_inner(),
+            RtdErrorKind::StaggeredSubmissionHoldQuotaFull
+        ));
+        assert_eq!(quota_rejections(&metrics, "entries"), 1);
+        assert_eq!(quota_rejections(&metrics, "bytes"), 0);
+        drop(first);
+        drop(second);
+        assert_eq!(held(&quota), (0, 0));
+    }
 }
 
 /// Staggering through the pull-based transaction pool: entries are held inside the pool
@@ -1655,9 +2111,9 @@ mod pool_tests {
     use rtd_types::transaction::MAX_UNPAID_ALLOWED_PROPOSERS;
 
     use super::*;
-    use crate::admission_queue::AdmissionQueueMetrics;
     use crate::authority::AuthorityState;
     use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use crate::consensus_adapter::ConsensusAdapterMetrics;
     use crate::consensus_adapter::consensus_tests::test_user_transaction;
     use crate::consensus_handler::SequencedConsensusTransaction;
     use crate::consensus_transaction_pool::ConsensusTransactionPool;
@@ -1767,8 +2223,14 @@ mod pool_tests {
         });
         let (state, sender, keypair, _, immediate_gas, candidates) = setup().await;
         let epoch_store = state.epoch_store_for_testing();
-        // Capacity 10 gives a held quota of 10 / STAGGERED_HELD_QUOTA_DIVISOR = 2.
-        let pool = pool_for(&state);
+        // Capacity 3 gives a held quota of 75% of 3, rounded down to 2.
+        let metrics = Arc::new(AdmissionQueueMetrics::new_for_tests());
+        let pool = Arc::new(ConsensusTransactionPool::new_for_tests(
+            epoch_store.clone(),
+            state.get_cache_writer().clone(),
+            3,
+            metrics.clone(),
+        ));
 
         let staggered = epoch_store.staggered_submission();
         staggered.set_params_for_testing(StaggerParams {
@@ -1799,9 +2261,16 @@ mod pool_tests {
         assert!(
             matches!(
                 error.as_inner(),
-                rtd_types::error::RtdErrorKind::ValidatorOverloadedRetryAfter { .. }
+                rtd_types::error::RtdErrorKind::StaggeredSubmissionHoldQuotaFull
             ),
             "unexpected quota rejection error: {error}"
+        );
+        assert_eq!(
+            metrics
+                .pool_staggered_quota_rejected
+                .with_label_values(&["entries"])
+                .get(),
+            1
         );
 
         // An immediate-slot transaction is unaffected by the quota and is proposed.
@@ -1829,6 +2298,9 @@ mod pool_tests {
             10,
             None,
             Some(ttl),
+            None,
+            // 20% of capacity 10 gives a held quota of 2.
+            20,
             metrics.clone(),
             crate::consensus_adapter::ConsensusAdapterMetrics::new_test(),
         ));
@@ -1866,6 +2338,90 @@ mod pool_tests {
         let gas = held_gas.next().expect("not enough held-slot gas objects");
         let (_receiver, _) = insert(&pool, &state, sender, &keypair, gas).await;
         pool.close();
+    }
+
+    #[tokio::test]
+    async fn held_byte_quota_leaves_byte_capacity_for_unheld_entries() {
+        const MAX_BLOCK_BYTES: u64 = 4096;
+        const HELD_QUOTA_PERCENT: u8 = 50;
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
+            c.set_allowed_proposers_for_testing(true);
+            c.set_consensus_max_transactions_in_block_bytes_for_testing(MAX_BLOCK_BYTES);
+            c
+        });
+        let (state, sender, keypair, _, immediate_gas, candidates) = setup().await;
+        let epoch_store = state.epoch_store_for_testing();
+        // The byte capacity is raised to the block limit, so held entries may take half
+        // of it. The entry quota of 50% of 100 = 50 is
+        // not reached.
+        let metrics = Arc::new(AdmissionQueueMetrics::new_for_tests());
+        let pool = ConsensusTransactionPool::new(
+            epoch_store.clone(),
+            state.get_cache_writer().clone(),
+            100,
+            None,
+            None,
+            Some(1),
+            HELD_QUOTA_PERCENT,
+            metrics.clone(),
+            ConsensusAdapterMetrics::new_test(),
+        );
+        let byte_quota = MAX_BLOCK_BYTES * u64::from(HELD_QUOTA_PERCENT) / 100;
+
+        let staggered = epoch_store.staggered_submission();
+        staggered.set_params_for_testing(StaggerParams {
+            step: Duration::from_secs(60),
+            max_delay: Duration::from_secs(60),
+        });
+        staggered.set_active(true);
+
+        let mut held_gas = candidates
+            .iter()
+            .filter(|object| slot_for_gas(&epoch_store, &[object.id()]) == HELD_SLOT)
+            .cloned();
+
+        // Hold entries until the byte quota refuses one.
+        let error = loop {
+            let gas = held_gas.next().expect("not enough held-slot gas objects");
+            let tx = test_user_transaction(&state, sender, &keypair, gas, vec![]).await;
+            let consensus_tx =
+                ConsensusTransaction::new_user_transaction_v2_message(&state.name, tx.into());
+            if let Err(error) = pool.try_insert(pool.epoch(), 1, vec![consensus_tx]) {
+                break error;
+            }
+        };
+        assert!(
+            matches!(
+                error.as_inner(),
+                RtdErrorKind::StaggeredSubmissionHoldQuotaFull
+            ),
+            "unexpected quota rejection error: {error}"
+        );
+        let quota_rejections = |quota: &str| {
+            metrics
+                .pool_staggered_quota_rejected
+                .with_label_values(&[quota])
+                .get()
+        };
+        assert_eq!(quota_rejections("bytes"), 1);
+        assert_eq!(quota_rejections("entries"), 0);
+
+        // Every queued entry is held, so the bytes charged against the quota are the
+        // bytes the lane counts.
+        let held_bytes = metrics.pool_staggered_held_bytes.get();
+        assert_eq!(
+            held_bytes,
+            metrics.pool_bytes.with_label_values(&["user"]).get()
+        );
+        assert!(held_bytes >= byte_quota as i64);
+
+        // An entry that is not held still fits within the byte capacity and is proposed.
+        let (_receiver, _) = insert(&pool, &state, sender, &keypair, immediate_gas).await;
+        let (transactions, ack, _) = pool.take(10, usize::MAX);
+        assert_eq!(transactions.len(), 1, "immediate slot was held");
+        drop(ack);
+        pool.close();
+        assert_eq!(metrics.pool_staggered_held_bytes.get(), 0);
     }
 
     #[tokio::test]

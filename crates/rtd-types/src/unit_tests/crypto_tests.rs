@@ -121,8 +121,8 @@ proptest! {
         bytes in collection::vec(any::<u8>(), 0..1024)
     ){
         let _apkb = AuthorityPublicKeyBytes::from_bytes(&bytes);
-        let _rtdsig = Ed25519RtdSignature::from_bytes(&bytes);
-        let _rtdsig = Secp256k1RtdSignature::from_bytes(&bytes);
+        let _suisig = Ed25519RtdSignature::from_bytes(&bytes);
+        let _suisig = Secp256k1RtdSignature::from_bytes(&bytes);
         let _pk = PublicKey::try_from_bytes(SignatureScheme::BLS12381, &bytes);
         let _pk = PublicKey::try_from_bytes(SignatureScheme::ED25519, &bytes);
         let _pk = PublicKey::try_from_bytes(SignatureScheme::Secp256k1, &bytes);
@@ -241,14 +241,14 @@ fn mldsa65_standalone_gated_by_verify_params() {
         )
     };
 
-    // Default params match a network without the flag: rejected before the verifier runs.
-    let err = verify(&VerifyParams::default()).unwrap_err();
+    // Flag off, as on a network without `mldsa65_auth`: rejected before the verifier runs.
+    let err = verify(&VerifyParams::default().with_mldsa65_in_multisig(false)).unwrap_err();
     assert!(
         err.to_string()
             .contains("ML-DSA-65 signatures not supported"),
         "{err}"
     );
-    assert!(verify(&VerifyParams::default().with_mldsa65_in_multisig(true)).is_ok());
+    assert!(verify(&VerifyParams::default()).is_ok());
 
     // Classical schemes are untouched by the gate.
     let ed = RtdKeyPair::Ed25519(get_key_pair().1);
@@ -333,8 +333,107 @@ fn mldsa65_zklogin_ephemeral_rejected() {
 }
 
 #[test]
+fn zklogin_compact_secp256r1_ephemeral_key_gated_by_protocol_config() {
+    use crate::signature::{AuthenticatorTrait, VerifyParams};
+    use crate::signature_verification::VerifiedDigestCache;
+    use crate::zk_login_authenticator::ZkLoginAuthenticator;
+    use crate::zk_login_util::get_zklogin_inputs;
+    use fastcrypto::secp256r1::{Secp256r1KeyPair, Secp256r1PublicKey};
+    use std::sync::Arc;
+
+    // Find a key whose SEC1 compact encoding 0x05 || x decodes to the key itself. Each attempt
+    // succeeds with probability 1/2.
+    let mut rng = StdRng::from_seed([0; 32]);
+    let (kp, compact) = (0..64)
+        .find_map(|_| {
+            let kp = Secp256r1KeyPair::generate(&mut rng);
+            let mut compact = kp.public().as_bytes().to_vec();
+            compact[0] = 0x05;
+            (Secp256r1PublicKey::from_bytes(&compact).unwrap() == *kp.public())
+                .then(|| (RtdKeyPair::Secp256r1(kp), compact))
+        })
+        .expect("no key with a valid compact encoding found");
+
+    // An ephemeral signature that carries the compact encoding of its public key.
+    let msg = IntentMessage::new(Intent::rtd_transaction(), Foo("zklogin".to_string()));
+    let mut sig_bytes = Signature::new_secure(&msg, &kp).as_ref().to_vec();
+    let pk_start = sig_bytes.len() - compact.len();
+    sig_bytes[pk_start..].copy_from_slice(&compact);
+    let eph_sig = Signature::from_bytes(&sig_bytes).unwrap();
+
+    let inputs = get_zklogin_inputs();
+    let author = RtdAddress::try_from_unpadded(&inputs).unwrap();
+    let authenticator = ZkLoginAuthenticator::new(inputs, 10, eph_sig);
+    let verify = |params: &VerifyParams| match authenticator
+        .verify_claims(
+            &msg,
+            author,
+            params,
+            Arc::new(VerifiedDigestCache::new_empty()),
+        )
+        .map_err(|e| e.into_inner())
+    {
+        Err(crate::error::RtdErrorKind::InvalidSignature { error }) => {
+            error.contains("compact encoding")
+        }
+        _ => false,
+    };
+
+    // The test proof does not bind this ephemeral key, so verification fails in both cases. Only
+    // the strict check fails with the compact encoding error.
+    assert!(!verify(&VerifyParams::default()));
+    assert!(verify(
+        &VerifyParams::default().with_secp256r1_strict_public_keys(true)
+    ));
+}
+
+#[test]
 fn mldsa65_bcs_variant_index_pinned() {
     // The BCS tag is consensus-critical (serialized inside MultiSig committees).
     let kp = mldsa65_random_keypair();
     assert_eq!(bcs::to_bytes(&kp.public()).unwrap()[0], 5);
+}
+
+#[test]
+fn mldsa65_fixed_signature_verifies_and_pins_bcs() {
+    use crate::signature::VerifyParams;
+    use crate::signature_verification::VerifiedDigestCache;
+    use std::sync::Arc;
+
+    // Signing here is hedged, so the signature comes from a file. @noble/post-quantum 0.6.1
+    // produced it from MLDSA65_TEST_SEED with rnd = [0x42; 32], over the Blake2b-256 digest
+    // of the intent message below.
+    let sig = Hex::decode(include_str!("mldsa65_signature.hex").trim()).unwrap();
+    assert_eq!(sig.len(), 3309);
+    let pk = RtdKeyPair::MLDSA65(MLDSA65KeyPair::from_bytes(&MLDSA65_TEST_SEED).unwrap()).public();
+    let address: RtdAddress = (&pk).into();
+    assert_eq!(address.to_string(), MLDSA65_TEST_ADDRESS);
+
+    let envelope = [&[0x07][..], &sig, pk.as_ref()].concat();
+    let generic = GenericSignature::from_bytes(&envelope).unwrap();
+    let msg = IntentMessage::new(Intent::rtd_transaction(), Foo("mldsa65".to_string()));
+    generic
+        .verify_authenticator(
+            &msg,
+            address,
+            0,
+            &VerifyParams::default(),
+            Arc::new(VerifiedDigestCache::new_empty()),
+        )
+        .unwrap();
+
+    // A standalone signature is one byte string: ULEB128(5262), then flag || sig || pk.
+    assert_eq!(
+        bcs::to_bytes(&generic).unwrap(),
+        [&[0x8e, 0x29][..], &envelope].concat()
+    );
+    // A multisig member is the enum tag, then the bytes with no length prefix.
+    assert_eq!(
+        bcs::to_bytes(&pk).unwrap(),
+        [&[5][..], pk.as_ref()].concat()
+    );
+    assert_eq!(
+        bcs::to_bytes(&generic.to_compressed().unwrap()).unwrap(),
+        [&[5][..], &sig].concat()
+    );
 }

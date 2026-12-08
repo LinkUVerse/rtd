@@ -8,17 +8,21 @@ use futures::future::try_join_all;
 use prometheus::Registry;
 use prost_types::FieldMask;
 use rtd_rpc::Client;
+use rtd_rpc::client::HeadersInterceptor;
 use rtd_rpc::field::FieldMaskUtil;
 use rtd_rpc::proto::rtd::rpc::v2 as proto;
 use rtd_sdk_types::Address;
 use rtd_types::signature::GenericSignature;
 use rtd_types::transaction::Transaction;
 use rtd_types::transaction::TransactionData;
+use tonic::metadata::Ascii;
+use tonic::metadata::MetadataValue;
 use tracing::instrument;
 use url::Url;
 
-use crate::grpc_tls;
 use crate::metrics::GrpcMetricsLayer;
+
+pub const X_RTD_CLIENT_PROTOCOL_VERSION: &str = "x-rtd-client-protocol-version";
 
 // Programmable transaction validation requires the command count to be strictly less than the
 // protocol's 1,024-command limit.
@@ -65,8 +69,7 @@ impl FullnodeClient {
             return Ok(None);
         };
 
-        let uri = url.as_str().parse().context("invalid fullnode gRPC URL")?;
-        let client = grpc_tls::sdk_client(uri, "RTD_ARCHIVE_FULLNODE_GRPC")
+        let client = Client::new(url.to_string())
             .context("Failed to create client for gRPC endpoint")?
             .request_layer(GrpcMetricsLayer::new(
                 prefix.unwrap_or("fullnode"),
@@ -74,6 +77,16 @@ impl FullnodeClient {
             ));
 
         Ok(Some(Self { client }))
+    }
+
+    /// Forward the caller's protocol version on requests made by this client clone.
+    pub fn with_client_protocol_version(mut self, version: MetadataValue<Ascii>) -> Self {
+        let mut headers = HeadersInterceptor::new();
+        headers
+            .headers_mut()
+            .insert(X_RTD_CLIENT_PROTOCOL_VERSION, version);
+        self.client = self.client.with_headers(headers);
+        self
     }
 
     pub fn as_data_loader(&self) -> DataLoader<Self> {

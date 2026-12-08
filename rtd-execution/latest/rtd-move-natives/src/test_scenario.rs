@@ -281,6 +281,7 @@ pub fn end_transaction(
         }
     }
 
+    object_runtime_ref.mark_test_scenario_reset();
     let object_runtime_state = object_runtime_ref.take_state();
     // Determine writes and deletes
     // We pass the received objects since they should be viewed as "loaded" for the purposes of
@@ -295,6 +296,7 @@ pub fn end_transaction(
         accumulator_events,
         settlement_input_rtd: _,
         settlement_output_rtd: _,
+        balances_before: _,
     } = match results {
         Ok(res) => res,
         Err(_) => {

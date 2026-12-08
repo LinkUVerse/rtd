@@ -30,6 +30,7 @@ pub mod mock;
 pub mod rtd_system_state_inner_v1;
 pub mod rtd_system_state_inner_v2;
 pub mod rtd_system_state_summary;
+pub mod validator_pq_pubkey;
 
 #[cfg(msim)]
 mod simtest_rtd_system_state_inner;
@@ -249,6 +250,17 @@ pub fn get_rtd_system_state_wrapper(
     let result = bcs::from_bytes::<RtdSystemStateWrapper>(move_object.contents())
         .map_err(|err| RtdErrorKind::RtdSystemStateReadError(err.to_string()))?;
     Ok(result)
+}
+
+/// The ID of the system state's inner object for `version`: the dynamic field of the
+/// `RtdSystemState` wrapper (`0x5`) keyed by the wrapper's `version`.
+pub fn rtd_system_state_inner_id(version: u64) -> ObjectID {
+    crate::dynamic_field::derive_dynamic_field_id(
+        RTD_SYSTEM_STATE_OBJECT_ID,
+        &move_core_types::language_storage::TypeTag::U64,
+        &version.to_le_bytes(),
+    )
+    .expect("a u64 key type tag always serializes")
 }
 
 pub fn get_rtd_system_state(object_store: &dyn ObjectStore) -> Result<RtdSystemState, RtdError> {

@@ -179,7 +179,6 @@ feature_flags:
   randomize_checkpoint_tx_limit_in_tests: true
   gasless_transaction_drop_safety: true
   merge_randomness_into_checkpoint: true
-  periodic_checkpoint_commit_drains: true
   use_coin_party_owner: true
   enable_gasless: true
   gasless_verify_remaining_balance: true

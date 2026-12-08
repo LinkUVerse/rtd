@@ -19,6 +19,7 @@ use fastcrypto::traits::ToFromBytes;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use shared_crypto::intent::Intent;
+use shared_crypto::intent::IntentMessage;
 use shared_crypto::intent::IntentScope;
 use rtd_keys::key_identity::KeyIdentity;
 use rtd_keys::keystore::{AccountKeystore, FileBasedKeystore, InMemKeystore, Keystore};
@@ -39,6 +40,9 @@ use rtd_types::crypto::RtdKeyPair;
 use rtd_types::crypto::RtdSignatureInner;
 use rtd_types::crypto::get_key_pair;
 use rtd_types::crypto::get_key_pair_from_rng;
+use rtd_types::multisig::MultiSig;
+use rtd_types::multisig::MultiSigPublicKey;
+use rtd_types::signature::GenericSignature;
 use rtd_types::transaction::TEST_ONLY_GAS_UNIT_FOR_TRANSFER;
 use rtd_types::transaction::TransactionData;
 use tempfile::TempDir;
@@ -47,7 +51,7 @@ use tokio::test;
 // A valid ML-DSA-65 keystore blob (flag 0x07 || seed 0x02 * 32) in bech32;
 // crate `rtd` has no fastcrypto-pq dependency, so tests decode this instead
 // of generating a keypair.
-const MLDSA65_TEST_RTDPRIVKEY: &str =
+const MLDSA65_TEST_SUIPRIVKEY: &str =
     "rtdprivkey1qupqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqywvyjyv";
 
 const TEST_MNEMONIC: &str = "result crisp session latin must fruit genuine question prevent start coconut brave speak student dismiss";
@@ -87,7 +91,7 @@ async fn test_flag_in_signature_and_keypair() -> Result<(), anyhow::Error> {
         .import(None, RtdKeyPair::Ed25519(get_key_pair().1))
         .await?;
     keystore
-        .import(None, RtdKeyPair::decode(MLDSA65_TEST_RTDPRIVKEY).unwrap())
+        .import(None, RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap())
         .await?;
 
     for pk in keystore.entries() {
@@ -184,7 +188,7 @@ async fn test_read_write_keystore_with_flag() {
     assert!(kp_ed_read.is_err());
 
     // create ML-DSA-65 keypair
-    let kp_mldsa = RtdKeyPair::decode(MLDSA65_TEST_RTDPRIVKEY).unwrap();
+    let kp_mldsa = RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap();
     let addr_mldsa: RtdAddress = (&kp_mldsa.public()).into();
     let fp_mldsa = dir.path().join(format!("{}.key", addr_mldsa));
     let fp_mldsa_2 = fp_mldsa.clone();
@@ -752,7 +756,7 @@ async fn test_sign_command() -> Result<(), anyhow::Error> {
 
 #[tokio::test]
 async fn keytool_list_abbreviates_mldsa65_keys_only() {
-    let mldsa = Key::from(&RtdKeyPair::decode(MLDSA65_TEST_RTDPRIVKEY).unwrap());
+    let mldsa = Key::from(&RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap());
     let ed25519_kp = RtdKeyPair::Ed25519(get_key_pair().1);
     let full_mldsa = mldsa.public_base64_key.clone();
     let full_ed25519 = Key::from(&ed25519_kp).public_base64_key.clone();
@@ -769,4 +773,227 @@ async fn keytool_list_abbreviates_mldsa65_keys_only() {
     let shown = format!("{}", CommandOutput::List(vec![Key::from(&ed25519_kp)]));
     assert!(shown.contains(&full_ed25519));
     assert!(!shown.contains("add --json for the full key"));
+}
+
+#[test]
+async fn keytool_abbreviates_mldsa65_signatures_and_multisig_keys() -> Result<(), anyhow::Error> {
+    let mut keystore = Keystore::from(InMemKeystore::new_insecure_for_tests(1));
+    let mldsa = RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap();
+    let mldsa_pk = mldsa.public();
+    keystore.import(None, mldsa).await?;
+    let mut context = WalletContext::new_for_tests(keystore, None, None);
+    let ed25519 = *context.config.keystore.addresses().first().unwrap();
+    let ed25519_pk = context.config.keystore.export(&ed25519)?.public();
+    let hint = "add --json for the full signature";
+
+    let tx_data = TransactionData::new_pay_rtd(
+        ed25519,
+        vec![],
+        vec![RtdAddress::ZERO],
+        vec![1],
+        (ObjectID::ZERO, SequenceNumber::new(), ObjectDigest::MIN),
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        1,
+    )
+    .unwrap();
+    let mut sign = async |address: RtdAddress| {
+        let output = KeyToolCommand::Sign {
+            address: KeyIdentity::Address(address),
+            data: Base64::encode(bcs::to_bytes(&tx_data).unwrap()),
+            intent: None,
+        }
+        .execute(&mut context)
+        .await
+        .unwrap();
+        let CommandOutput::Sign(data) = &output else {
+            panic!("expected a signature");
+        };
+        (data.rtd_signature.clone(), format!("{output}"))
+    };
+
+    let (ed25519_sig, shown) = sign(ed25519).await;
+    assert!(shown.contains(&ed25519_sig));
+    assert!(!shown.contains(hint));
+    let (mldsa_sig, shown) = sign(RtdAddress::from(&mldsa_pk)).await;
+    assert!(!shown.contains(&mldsa_sig[..64]));
+    assert!(shown.contains(hint));
+
+    // A multisig with an ML-DSA-65 member: the address, the combined signature and its parts.
+    let (pks, weights) = (vec![mldsa_pk.clone(), ed25519_pk.clone()], vec![1, 1]);
+    let shown = format!(
+        "{}",
+        KeyToolCommand::MultiSigAddress {
+            threshold: 2,
+            pks: pks.clone(),
+            weights: weights.clone(),
+        }
+        .execute(&mut context)
+        .await?
+    );
+    assert!(!shown.contains(&mldsa_pk.encode_base64()));
+    assert!(shown.contains("add --json for the full key"));
+    assert!(shown.contains(&ed25519_pk.encode_base64()));
+
+    let combined = KeyToolCommand::MultiSigCombinePartialSig {
+        sigs: vec![
+            GenericSignature::decode_base64(&mldsa_sig).unwrap(),
+            GenericSignature::decode_base64(&ed25519_sig).unwrap(),
+        ],
+        pks,
+        weights,
+        threshold: 2,
+    }
+    .execute(&mut context)
+    .await?;
+    let CommandOutput::MultiSigCombinePartialSig(data) = &combined else {
+        panic!("expected a multisig");
+    };
+    let GenericSignature::MultiSig(multisig) = data.multisig_parsed.clone() else {
+        panic!("expected a multisig");
+    };
+    let ed25519_part = Base64::encode(multisig.get_sigs()[1].as_ref());
+    let shown = format!("{combined}");
+    assert!(!shown.contains(&data.multisig_serialized));
+    assert!(shown.contains(hint));
+
+    let shown = format!(
+        "{}",
+        KeyToolCommand::DecodeMultiSig {
+            multisig,
+            tx_bytes: None,
+            cur_epoch: 0,
+        }
+        .execute(&mut context)
+        .await?
+    );
+    assert!(!shown.contains(&mldsa_pk.encode_base64()));
+    assert!(shown.contains(hint));
+    // The Ed25519 member keeps its full key and signature.
+    assert!(shown.contains(&ed25519_pk.encode_base64()));
+    assert!(shown.contains(&ed25519_part));
+    Ok(())
+}
+
+fn pay_rtd_from(sender: RtdAddress) -> TransactionData {
+    let gas = (
+        ObjectID::random(),
+        SequenceNumber::new(),
+        ObjectDigest::random(),
+    );
+    TransactionData::new_pay_rtd(
+        sender,
+        vec![gas],
+        vec![RtdAddress::random_for_testing_only()],
+        vec![10000],
+        gas,
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        1,
+    )
+    .unwrap()
+}
+
+// Keytool verifies offline with `VerifyParams::default()`, so that has to accept
+// ML-DSA-65.
+#[tokio::test]
+async fn keytool_verifies_mldsa65_offline() -> Result<(), anyhow::Error> {
+    let kp = RtdKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap();
+    let keystore = Keystore::from(InMemKeystore::new_insecure_for_tests(0));
+    let mut context = WalletContext::new_for_tests(keystore, None, None);
+
+    let tx_data = pay_rtd_from((&kp.public()).into());
+    let sig = Signature::new_secure(
+        &IntentMessage::new(Intent::rtd_transaction(), tx_data.clone()),
+        &kp,
+    );
+    let out = KeyToolCommand::DecodeOrVerifyTx {
+        tx_bytes: Base64::encode(bcs::to_bytes(&tx_data)?),
+        sig: Some(GenericSignature::Signature(sig)),
+        cur_epoch: 0,
+    }
+    .execute(&mut context)
+    .await?;
+    match out {
+        CommandOutput::DecodeOrVerifyTx(o) => o.result.expect("a signature was passed")?,
+        other => panic!("unexpected output {other}"),
+    }
+
+    // (members, threshold, signers): ML-DSA-65 alone, both schemes signing, and a
+    // mixed committee where only the Ed25519 member signs.
+    let ed = RtdKeyPair::Ed25519(get_key_pair().1);
+    let cases = [
+        (vec![&kp], 1, vec![&kp]),
+        (vec![&kp, &ed], 2, vec![&kp, &ed]),
+        (vec![&kp, &ed], 1, vec![&ed]),
+    ];
+    for (members, threshold, signers) in cases {
+        let pks = members.iter().map(|k| k.public()).collect();
+        let multisig_pk = MultiSigPublicKey::new(pks, vec![1; members.len()], threshold)?;
+        let tx_data = pay_rtd_from((&multisig_pk).into());
+        let msg = IntentMessage::new(Intent::rtd_transaction(), tx_data.clone());
+        let sigs = signers
+            .iter()
+            .map(|k| Signature::new_secure(&msg, *k).into())
+            .collect();
+        let multisig = MultiSig::combine(sigs, multisig_pk)?;
+        let res = decode_multisig(&mut context, multisig, &tx_data).await?;
+        assert_eq!(res, "OK");
+    }
+    Ok(())
+}
+
+async fn decode_multisig(
+    context: &mut WalletContext,
+    multisig: MultiSig,
+    tx_data: &TransactionData,
+) -> Result<String, anyhow::Error> {
+    let out = KeyToolCommand::DecodeMultiSig {
+        multisig,
+        tx_bytes: Some(Base64::encode(bcs::to_bytes(tx_data)?)),
+        cur_epoch: 0,
+    }
+    .execute(context)
+    .await?;
+    match out {
+        CommandOutput::DecodeMultiSig(o) => Ok(o.sig_verify_result),
+        other => panic!("unexpected output {other}"),
+    }
+}
+
+// A valid multisig says nothing about a transaction that does not need its signature.
+#[tokio::test]
+async fn keytool_decode_multisig_checks_the_signer() -> Result<(), anyhow::Error> {
+    let kp = RtdKeyPair::Ed25519(get_key_pair().1);
+    let multisig_pk = MultiSigPublicKey::new(vec![kp.public()], vec![1], 1)?;
+    let keystore = Keystore::from(InMemKeystore::new_insecure_for_tests(0));
+    let mut context = WalletContext::new_for_tests(keystore, None, None);
+    let sign = |tx_data: &TransactionData| {
+        let msg = IntentMessage::new(Intent::rtd_transaction(), tx_data.clone());
+        let sig = Signature::new_secure(&msg, &kp).into();
+        MultiSig::combine(vec![sig], multisig_pk.clone())
+    };
+
+    // Someone else's transaction: the signature verifies, but the multisig is not a signer.
+    let other = RtdAddress::random_for_testing_only();
+    let tx_data = pay_rtd_from(other);
+    let res = decode_multisig(&mut context, sign(&tx_data)?, &tx_data).await?;
+    assert!(res.contains("is not the sender or gas owner"), "{res}");
+
+    // As the gas owner of a sponsored transaction it is a required signer.
+    let gas = (
+        ObjectID::random(),
+        SequenceNumber::new(),
+        ObjectDigest::random(),
+    );
+    let tx_data = TransactionData::new_transfer_rtd_allow_sponsor(
+        RtdAddress::random_for_testing_only(),
+        other,
+        None,
+        gas,
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        1,
+        (&multisig_pk).into(),
+    );
+    let res = decode_multisig(&mut context, sign(&tx_data)?, &tx_data).await?;
+    assert_eq!(res, "OK");
+    Ok(())
 }

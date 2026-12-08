@@ -1051,7 +1051,7 @@ async fn start(
 
     let fullnode_rpc_address = if no_full_node {
         swarm_builder = swarm_builder.with_fullnode_count(0);
-        let mut fullnode_rpc_address = rtd_config::node::default_json_rpc_address();
+        let mut fullnode_rpc_address = rtd_config::node::default_fullnode_http_address();
         fullnode_rpc_address.set_port(fullnode_rpc_port);
         fullnode_rpc_address
     } else {
@@ -1069,8 +1069,13 @@ async fn start(
                         fullnode_config_path
                     ))
                 })?;
-            fullnode_config.json_rpc_address.set_port(fullnode_rpc_port);
-            fullnode_config.rpc = Some(rpc_config);
+            let mut http_address = fullnode_config.fullnode_http_address();
+            http_address.set_port(fullnode_rpc_port);
+            fullnode_config.json_rpc_address = None;
+            fullnode_config.rpc = Some(rtd_config::RpcConfig {
+                http_address: Some(http_address),
+                ..rpc_config
+            });
             if disable_fullnode_pruning {
                 let pruning = &mut fullnode_config.authority_store_pruning_config;
                 pruning.set_num_epochs_to_retain(u64::MAX);
@@ -1092,13 +1097,13 @@ async fn start(
                     .checkpoint_executor_config
                     .data_ingestion_dir = Some(dir.clone());
             }
-            let fullnode_rpc_address = fullnode_config.json_rpc_address;
+            let fullnode_rpc_address = fullnode_config.fullnode_http_address();
             swarm_builder = swarm_builder
                 .with_fullnode_count(1)
                 .with_fullnode_config(fullnode_config);
             fullnode_rpc_address
         } else {
-            let mut fullnode_rpc_address = rtd_config::node::default_json_rpc_address();
+            let mut fullnode_rpc_address = rtd_config::node::default_fullnode_http_address();
             fullnode_rpc_address.set_port(fullnode_rpc_port);
             swarm_builder = swarm_builder
                 .with_fullnode_count(1)
@@ -1265,9 +1270,6 @@ async fn start(
                     .parse()
                     .context("Failed to parse fullnode gRPC URL into a checkpoint stream URI")?,
             ),
-            publication_guard_ca: None,
-            publication_guard_identity: None,
-            publication_guard_url: None,
         };
 
         rpc_services = rpc_services.merge(
@@ -1558,7 +1560,7 @@ async fn genesis(
 
     let fullnode_config = FullnodeConfigBuilder::new()
         .with_config_directory(rtd_config_dir.to_path_buf())
-        .with_rpc_addr(rtd_config::node::default_json_rpc_address())
+        .with_rpc_addr(rtd_config::node::default_fullnode_http_address())
         .build(&mut OsRng, &network_config);
 
     fullnode_config.save(rtd_config_dir.join(RTD_FULLNODE_CONFIG))?;
@@ -1577,7 +1579,7 @@ async fn genesis(
                 .with_network_address("/ip4/0.0.0.0/tcp/8080/http".parse().unwrap())
                 .with_metrics_address("0.0.0.0:9184".parse().unwrap())
                 .with_admin_interface_port(1337)
-                .with_json_rpc_address("0.0.0.0:9000".parse().unwrap())
+                .with_rpc_addr("0.0.0.0:9000".parse().unwrap())
                 .with_genesis(Genesis::new_from_file("/opt/rtd/config/genesis.blob"))
                 .build(&mut OsRng, &network_config);
             ssfn_nodes.push(ssfn_config.clone());
@@ -1632,7 +1634,7 @@ async fn genesis(
         client_config.active_address = active_address;
     }
 
-    let rpc = socket_addr_to_url(fullnode_config.json_rpc_address)?
+    let rpc = socket_addr_to_url(fullnode_config.fullnode_http_address())?
         .to_string()
         .trim_end_matches("/")
         .to_string();

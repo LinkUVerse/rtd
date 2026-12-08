@@ -35,7 +35,7 @@ rtd-config.workspace = true
 rtd-network.workspace = true
 rtd-types.workspace = true
 rtd-keys.workspace = true
-rtd-protocol-config.workspace = true
+rtd-protocol-config = { workspace = true, features = ["testing"] }
 rtd-test-transaction-builder.workspace = true
 rtd-swarm-config.workspace = true
 rtd-surfer.workspace = true

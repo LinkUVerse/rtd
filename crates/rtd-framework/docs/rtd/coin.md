@@ -62,6 +62,9 @@ tokens and coins. <code><a href="../rtd/coin.md#rtd_coin_Coin">Coin</a></code> c
 -  [Function `new_deny_cap_v2`](#rtd_coin_new_deny_cap_v2)
 -  [Function `new_treasury_cap`](#rtd_coin_new_treasury_cap)
 -  [Function `allow_global_pause`](#rtd_coin_allow_global_pause)
+-  [Function `destroy_deny_cap_v2`](#rtd_coin_destroy_deny_cap_v2)
+-  [Function `deny_list_v2_mark_migrated`](#rtd_coin_deny_list_v2_mark_migrated)
+-  [Function `unmigrated_deny_list_v2_key`](#rtd_coin_unmigrated_deny_list_v2_key)
 -  [Function `new_coin_metadata`](#rtd_coin_new_coin_metadata)
 -  [Function `update_coin_metadata`](#rtd_coin_update_coin_metadata)
 -  [Function `supply`](#rtd_coin_supply)
@@ -71,7 +74,16 @@ tokens and coins. <code><a href="../rtd/coin.md#rtd_coin_Coin">Coin</a></code> c
 -  [Function `deny_list_contains`](#rtd_coin_deny_list_contains)
 
 
-<pre><code><b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
+<pre><code><b>use</b> <a href="../std/address.md#std_address">std::address</a>;
+<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
+<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
+<b>use</b> <a href="../std/internal.md#std_internal">std::internal</a>;
+<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
+<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
+<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
+<b>use</b> <a href="../std/u128.md#std_u128">std::u128</a>;
+<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
+<b>use</b> <a href="../rtd/accumulator.md#rtd_accumulator">rtd::accumulator</a>;
 <b>use</b> <a href="../rtd/accumulator_settlement.md#rtd_accumulator_settlement">rtd::accumulator_settlement</a>;
 <b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
 <b>use</b> <a href="../rtd/bag.md#rtd_bag">rtd::bag</a>;
@@ -95,15 +107,6 @@ tokens and coins. <code><a href="../rtd/coin.md#rtd_coin_Coin">Coin</a></code> c
 <b>use</b> <a href="../rtd/url.md#rtd_url">rtd::url</a>;
 <b>use</b> <a href="../rtd/vec_map.md#rtd_vec_map">rtd::vec_map</a>;
 <b>use</b> <a href="../rtd/vec_set.md#rtd_vec_set">rtd::vec_set</a>;
-<b>use</b> <a href="../std/address.md#std_address">std::address</a>;
-<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
-<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
-<b>use</b> <a href="../std/internal.md#std_internal">std::internal</a>;
-<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
-<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
-<b>use</b> <a href="../std/type_name.md#std_type_name">std::type_name</a>;
-<b>use</b> <a href="../std/u128.md#std_u128">std::u128</a>;
-<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
 </code></pre>
 
 
@@ -404,6 +407,16 @@ Trying to split a coin more times than its balance allows.
 
 
 <pre><code><b>const</b> <a href="../rtd/coin.md#rtd_coin_EGlobalPauseNotAllowed">EGlobalPauseNotAllowed</a>: u64 = 3;
+</code></pre>
+
+
+
+<a name="rtd_coin_ECoinTypeMigrated"></a>
+
+
+
+<pre><code>#[error]
+<b>const</b> <a href="../rtd/coin.md#rtd_coin_ECoinTypeMigrated">ECoinTypeMigrated</a>: vector&lt;u8&gt; = b"The <a href="../rtd/coin.md#rtd_coin">coin</a> type <b>has</b> migrated to <a href="../rtd/coin_regulation.md#rtd_coin_regulation">coin_regulation</a> and no longer uses the deny list.";
 </code></pre>
 
 
@@ -1150,7 +1163,7 @@ address will be unable to receive objects of this coin type.
     addr: <b>address</b>,
     ctx: &<b>mut</b> TxContext,
 ) {
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_add(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty, addr, ctx)
 }
 </code></pre>
@@ -1183,7 +1196,7 @@ next epoch.
     addr: <b>address</b>,
     ctx: &<b>mut</b> TxContext,
 ) {
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_remove(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty, addr, ctx)
 }
 </code></pre>
@@ -1214,7 +1227,7 @@ in the current epoch will be unable to receive objects of this coin type.
     addr: <b>address</b>,
     ctx: &TxContext,
 ): bool {
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_contains_current_epoch(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty, addr, ctx)
 }
 </code></pre>
@@ -1242,7 +1255,7 @@ start of the next epoch, the address will be unable to receive objects of this c
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="../rtd/coin.md#rtd_coin_deny_list_v2_contains_next_epoch">deny_list_v2_contains_next_epoch</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &DenyList, addr: <b>address</b>): bool {
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_contains_next_epoch(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty, addr)
 }
 </code></pre>
@@ -1275,7 +1288,7 @@ addresses will be unable to receive objects of this coin type.
     ctx: &<b>mut</b> TxContext,
 ) {
     <b>assert</b>!(deny_cap.<a href="../rtd/coin.md#rtd_coin_allow_global_pause">allow_global_pause</a>, <a href="../rtd/coin.md#rtd_coin_EGlobalPauseNotAllowed">EGlobalPauseNotAllowed</a>);
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_enable_global_pause(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty, ctx)
 }
 </code></pre>
@@ -1308,7 +1321,7 @@ type will still be paused until the start of the next epoch.
     ctx: &<b>mut</b> TxContext,
 ) {
     <b>assert</b>!(deny_cap.<a href="../rtd/coin.md#rtd_coin_allow_global_pause">allow_global_pause</a>, <a href="../rtd/coin.md#rtd_coin_EGlobalPauseNotAllowed">EGlobalPauseNotAllowed</a>);
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_disable_global_pause(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty, ctx)
 }
 </code></pre>
@@ -1337,7 +1350,7 @@ Check if the global pause is enabled for the given coin type in the current epoc
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &DenyList,
     ctx: &TxContext,
 ): bool {
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_is_global_pause_enabled_current_epoch(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty, ctx)
 }
 </code></pre>
@@ -1363,7 +1376,7 @@ Check if the global pause is enabled for the given coin type in the next epoch.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="../rtd/coin.md#rtd_coin_deny_list_v2_is_global_pause_enabled_next_epoch">deny_list_v2_is_global_pause_enabled_next_epoch</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &DenyList): bool {
-    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>let</b> ty = <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>);
     <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_is_global_pause_enabled_next_epoch(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty)
 }
 </code></pre>
@@ -1762,6 +1775,83 @@ Destroy legacy <code><a href="../rtd/coin.md#rtd_coin_CoinMetadata">CoinMetadata
 
 <pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/coin.md#rtd_coin_allow_global_pause">allow_global_pause</a>&lt;T&gt;(cap: &<a href="../rtd/coin.md#rtd_coin_DenyCapV2">DenyCapV2</a>&lt;T&gt;): bool {
     cap.<a href="../rtd/coin.md#rtd_coin_allow_global_pause">allow_global_pause</a>
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_coin_destroy_deny_cap_v2"></a>
+
+## Function `destroy_deny_cap_v2`
+
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/coin.md#rtd_coin_destroy_deny_cap_v2">destroy_deny_cap_v2</a>&lt;T&gt;(cap: <a href="../rtd/coin.md#rtd_coin_DenyCapV2">rtd::coin::DenyCapV2</a>&lt;T&gt;): (<a href="../rtd/object.md#rtd_object_UID">rtd::object::UID</a>, bool)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/coin.md#rtd_coin_destroy_deny_cap_v2">destroy_deny_cap_v2</a>&lt;T&gt;(cap: <a href="../rtd/coin.md#rtd_coin_DenyCapV2">DenyCapV2</a>&lt;T&gt;): (UID, bool) {
+    <b>let</b> <a href="../rtd/coin.md#rtd_coin_DenyCapV2">DenyCapV2</a> { id, <a href="../rtd/coin.md#rtd_coin_allow_global_pause">allow_global_pause</a> } = cap;
+    (id, <a href="../rtd/coin.md#rtd_coin_allow_global_pause">allow_global_pause</a>)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_coin_deny_list_v2_mark_migrated"></a>
+
+## Function `deny_list_v2_mark_migrated`
+
+Mark <code>T</code> as migrated, after which every <code>deny_list_v2_*</code> function aborts for <code>T</code>.
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/coin.md#rtd_coin_deny_list_v2_mark_migrated">deny_list_v2_mark_migrated</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &<b>mut</b> <a href="../rtd/deny_list.md#rtd_deny_list_DenyList">rtd::deny_list::DenyList</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../rtd/package.md#rtd_package">package</a>) <b>fun</b> <a href="../rtd/coin.md#rtd_coin_deny_list_v2_mark_migrated">deny_list_v2_mark_migrated</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &<b>mut</b> DenyList) {
+    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_mark_migrated(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="rtd_coin_unmigrated_deny_list_v2_key"></a>
+
+## Function `unmigrated_deny_list_v2_key`
+
+
+
+<pre><code><b>fun</b> <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &<a href="../rtd/deny_list.md#rtd_deny_list_DenyList">rtd::deny_list::DenyList</a>): vector&lt;u8&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../rtd/coin.md#rtd_coin_unmigrated_deny_list_v2_key">unmigrated_deny_list_v2_key</a>&lt;T&gt;(<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>: &DenyList): vector&lt;u8&gt; {
+    <b>let</b> ty = type_name::with_defining_ids&lt;T&gt;().into_string().into_bytes();
+    <b>assert</b>!(!<a href="../rtd/deny_list.md#rtd_deny_list">deny_list</a>.v2_is_migrated(<a href="../rtd/coin.md#rtd_coin_DENY_LIST_COIN_INDEX">DENY_LIST_COIN_INDEX</a>, ty), <a href="../rtd/coin.md#rtd_coin_ECoinTypeMigrated">ECoinTypeMigrated</a>);
+    ty
 }
 </code></pre>
 

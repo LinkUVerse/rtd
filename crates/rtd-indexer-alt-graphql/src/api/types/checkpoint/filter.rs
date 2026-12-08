@@ -7,11 +7,9 @@ use std::ops::RangeInclusive;
 use anyhow::Context as _;
 use async_graphql::Context;
 use async_graphql::Error as RpcError;
-use async_graphql::ErrorExtensions;
 use async_graphql::InputObject;
 use diesel::prelude::QueryableByName;
 use diesel::sql_types::BigInt;
-use rtd_indexer_alt_reader::alpha_ledger_grpc_reader::AlphaLedgerGrpcReader;
 use rtd_indexer_alt_reader::pg_reader::PgReader;
 use rtd_sql_macro::query;
 
@@ -80,69 +78,22 @@ impl CheckpointFilter {
     }
 }
 
-/// Read the Ledger service coverage and reject a lagging or unavailable dependency.
-pub(crate) async fn ledger_reader_lo(
-    reader: &AlphaLedgerGrpcReader,
-    checkpoint_viewed_at: u64,
-) -> Result<u64, RpcError> {
-    let range = reader.checkpoint_range().await.map_err(|_| {
-        RpcError::new("Ledger checkpoint coverage unavailable")
-            .extend_with(|_, extensions| extensions.set("code", "DEPENDENCY_UNAVAILABLE"))
-    })?;
-    if checkpoint_viewed_at > *range.end() {
-        return Err(RpcError::new("Ledger has not indexed the query checkpoint")
-            .extend_with(|_, extensions| extensions.set("code", "INDEXER_NOT_READY")));
-    }
-    Ok(*range.start())
-}
-
-pub(crate) fn checked_checkpoint_bounds(
-    cp_after: Option<u64>,
-    cp_at: Option<u64>,
-    cp_before: Option<u64>,
-    reader_lo: u64,
-    checkpoint_viewed_at: u64,
-) -> Result<Option<RangeInclusive<u64>>, RpcError> {
-    if let Some(checkpoint) = cp_at {
-        if checkpoint > checkpoint_viewed_at {
-            return Err(
-                RpcError::new(format!("Checkpoint {checkpoint} in the future"))
-                    .extend_with(|_, extensions| extensions.set("code", "BAD_USER_INPUT")),
-            );
-        }
-        if checkpoint < reader_lo {
-            return Err(RpcError::new(format!(
-                "Checkpoint {checkpoint} precedes available lower bound {reader_lo}"
-            ))
-            .extend_with(|_, extensions| extensions.set("code", "CHECKPOINT_NOT_COVERED")));
-        }
-    }
-    // An explicit lower bound must not be silently clamped past missing history.
-    // Requests with no lower bound start at available history, but a range wholly
-    // before that history is unavailable. Preserve genuinely empty intersections.
-    if cp_at.is_none() {
-        if let Some(requested) =
-            checkpoint_bounds(cp_after, None, cp_before, 0, checkpoint_viewed_at)
-        {
-            if (cp_after.is_some() && *requested.start() < reader_lo)
-                || *requested.end() < reader_lo
-            {
-                return Err(RpcError::new(format!(
-                    "Checkpoint range precedes available lower bound {reader_lo}"
-                ))
-                .extend_with(|_, extensions| extensions.set("code", "CHECKPOINT_NOT_COVERED")));
-            }
-        }
-    }
-    Ok(checkpoint_bounds(
-        cp_after,
-        cp_at,
-        cp_before,
-        reader_lo,
-        checkpoint_viewed_at,
-    ))
-}
-
+/// The bounds on checkpoint sequence number, imposed by filters. The outermost bounds are
+/// determined by the lowest checkpoint that is safe to read from (reader_lo) and the highest
+/// checkpoint that has been processed based on the context's watermark(checkpoint_viewed_at).
+///
+/// ```ignore
+///     reader_lo                                                     checkpoint_viewed_at
+///     [-----------------------------------------------------------------]
+/// ```
+///
+/// The bounds are further tightened by the filters if they are present.
+///
+/// ```ignore
+///    filter.after_checkpoint                         filter.before_checkpoint
+///         [------------[--------------------------]------------]
+///                         filter.at_checkpoint
+/// ```
 pub(crate) fn checkpoint_bounds(
     cp_after: Option<u64>,
     cp_at: Option<u64>,
@@ -183,6 +134,10 @@ pub(crate) fn checkpoint_bounds(
 ///
 /// pg_lo: The maximum of the cursor and the start of the checkpoint bound.
 /// pg_hi_inclusive: The minimum of the cursor and the end of the checkpoint bound.
+///
+/// A cursor outside the checkpoint bound on the side the page is drawn from (`after` below it going
+/// forward, `before` above it going backward) is kept as the page's edge element, so
+/// `paginate_results` trims it as redundant instead of treating the page as out of bounds.
 pub(super) fn cp_unfiltered(cp_bounds: &RangeInclusive<u64>, page: &Page<CCheckpoint>) -> Vec<u64> {
     let cp_lo = *cp_bounds.start();
     let cp_hi = *cp_bounds.end();
@@ -196,14 +151,25 @@ pub(super) fn cp_unfiltered(cp_bounds: &RangeInclusive<u64>, page: &Page<CCheckp
         .map_or(cp_hi, |cursor| cursor.sequence_number().min(cp_hi));
 
     if page.is_from_front() {
-        (pg_lo..=pg_hi_inclusive)
+        let redundant_after = page
+            .after()
+            .map(|cursor| cursor.sequence_number())
+            .filter(|after| *after < cp_lo);
+        redundant_after
+            .into_iter()
+            .chain(pg_lo..=pg_hi_inclusive)
             .take(page.limit_with_overhead())
             .collect()
     } else {
+        let redundant_before = page
+            .before()
+            .map(|cursor| cursor.sequence_number())
+            .filter(|before| *before > cp_hi);
         // Graphql last syntax expects results to be in ascending order. If we are paginating backwards,
         // we reverse the results after applying limits.
-        let mut results: Vec<_> = (pg_lo..=pg_hi_inclusive)
-            .rev()
+        let mut results: Vec<_> = redundant_before
+            .into_iter()
+            .chain((pg_lo..=pg_hi_inclusive).rev())
             .take(page.limit_with_overhead())
             .collect();
         results.reverse();
@@ -269,63 +235,85 @@ fn min_option<T: Ord>(xs: impl IntoIterator<Item = Option<T>>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
+    use crate::api::types::checkpoint::CheckpointToken;
+    use crate::pagination::PageLimits;
+
     use super::*;
 
-    #[test]
-    fn checked_bounds_reject_explicit_uncovered_checkpoint() {
-        let future = checked_checkpoint_bounds(None, Some(201), None, 5, 200).unwrap_err();
-        assert_eq!(future.message, "Checkpoint 201 in the future");
-        let old = checked_checkpoint_bounds(None, Some(4), None, 5, 200).unwrap_err();
-        assert_eq!(old.message, "Checkpoint 4 precedes available lower bound 5");
+    fn page(
+        first: Option<u64>,
+        after: Option<u64>,
+        last: Option<u64>,
+        before: Option<u64>,
+    ) -> Page<CCheckpoint> {
+        let limits = PageLimits {
+            default: 3,
+            max: 10,
+        };
+        Page::from_params(
+            &limits,
+            first,
+            after.map(CheckpointToken::cursor),
+            last,
+            before.map(CheckpointToken::cursor),
+        )
+        .unwrap()
+    }
+
+    /// Paginate `cp_unfiltered`'s output the way `Checkpoint::paginate` does, returning the
+    /// checkpoints on the page.
+    fn paginate(cp_bounds: RangeInclusive<u64>, page: &Page<CCheckpoint>) -> Vec<u64> {
+        let conn = page
+            .paginate_results(
+                cp_unfiltered(&cp_bounds, page),
+                |c| CheckpointToken::cursor(*c),
+                Ok::<_, Infallible>,
+            )
+            .unwrap();
+        conn.edges.into_iter().map(|e| e.node).collect()
     }
 
     #[test]
-    fn checked_bounds_keep_endpoints_and_empty_ranges() {
-        for checkpoint in [5, 200] {
-            assert_eq!(
-                checked_checkpoint_bounds(None, Some(checkpoint), None, 5, 200).unwrap(),
-                Some(checkpoint..=checkpoint)
-            );
-        }
-        assert_eq!(
-            checked_checkpoint_bounds(Some(100), None, Some(50), 5, 200).unwrap(),
-            None
-        );
-        assert_eq!(
-            checked_checkpoint_bounds(None, None, Some(0), 5, 200).unwrap(),
-            None
-        );
-        assert_eq!(
-            checked_checkpoint_bounds(None, None, None, 5, 200).unwrap(),
-            Some(5..=200)
-        );
+    fn test_cp_unfiltered_after_cursor_at_after_checkpoint() {
+        // `after: cursor(10)` with `afterCheckpoint: 10`: the cursor is redundant with the bound.
+        let page = page(Some(3), Some(10), None, None);
+        assert_eq!(paginate(11..=100, &page), vec![11, 12, 13]);
     }
 
     #[test]
-    fn checked_bounds_reject_partial_and_wholly_pruned_ranges() {
-        for (after, before) in [(Some(3), Some(7)), (Some(3), None), (None, Some(5))] {
-            let error = checked_checkpoint_bounds(after, None, before, 5, 200).unwrap_err();
-            assert_eq!(
-                error.message,
-                "Checkpoint range precedes available lower bound 5"
-            );
-        }
+    fn test_cp_unfiltered_after_cursor_below_after_checkpoint() {
+        let page = page(Some(3), Some(4), None, None);
+        assert_eq!(paginate(11..=100, &page), vec![11, 12, 13]);
+    }
+
+    /// Backward pages never required the `after` cursor to be the first element.
+    #[test]
+    fn test_cp_unfiltered_after_cursor_below_bound_from_back() {
+        let page = page(None, Some(10), Some(3), None);
+        assert_eq!(paginate(11..=12, &page), vec![11, 12]);
+        assert_eq!(paginate(11..=100, &page), vec![98, 99, 100]);
     }
 
     #[test]
-    fn checked_bounds_preserve_exclusive_lower_endpoint() {
-        assert_eq!(
-            checked_checkpoint_bounds(Some(4), None, Some(7), 5, 200).unwrap(),
-            Some(5..=6)
-        );
-        assert_eq!(
-            checked_checkpoint_bounds(None, None, Some(7), 5, 200).unwrap(),
-            Some(5..=6)
-        );
-        assert_eq!(
-            checked_checkpoint_bounds(Some(3), None, Some(4), 5, 200).unwrap(),
-            None
-        );
+    fn test_cp_unfiltered_after_cursor_within_bound_unchanged() {
+        let page = page(Some(3), Some(20), None, None);
+        assert_eq!(paginate(11..=100, &page), vec![21, 22, 23]);
+    }
+
+    #[test]
+    fn test_cp_unfiltered_before_cursor_at_before_checkpoint() {
+        // `before: cursor(20)` with `beforeCheckpoint: 20`: the cursor is redundant with the bound.
+        let page = page(None, None, Some(3), Some(20));
+        assert_eq!(paginate(0..=19, &page), vec![17, 18, 19]);
+    }
+
+    #[test]
+    fn test_cp_unfiltered_before_cursor_above_bound_from_front() {
+        let page = page(Some(3), None, None, Some(20));
+        assert_eq!(paginate(10..=11, &page), vec![10, 11]);
+        assert_eq!(paginate(0..=19, &page), vec![0, 1, 2]);
     }
 
     #[test]

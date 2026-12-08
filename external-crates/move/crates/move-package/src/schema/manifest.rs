@@ -711,8 +711,8 @@ mod tests {
             flavor = "vanilla"
 
             [environments]
-            mainnet = "01020304"
-            testnet = "05060708"
+            mainnet = "35834a8a"
+            testnet = "4c78adac"
 
             [dependencies]
             foo = { git = "https://example.com/foo.git", rev = "releases/v1", rename-from = "Foo", override = true}
@@ -1053,7 +1053,7 @@ mod tests {
             other_fields = "fine"
 
             [environments]
-            mainnet = "01020304"
+            mainnet = "35834a8a"
             "#,
         )
         .unwrap();

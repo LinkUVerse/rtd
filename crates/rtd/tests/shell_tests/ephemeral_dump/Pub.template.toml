@@ -1,6 +1,6 @@
 build-env = "testnet"
 # TODO: this should be the ephemeral network, not testnet
-chain-id = "01234567"
+chain-id = "4c78adac"
 
 [[published]]
 source = { local = "<DEP-PATH>" }
