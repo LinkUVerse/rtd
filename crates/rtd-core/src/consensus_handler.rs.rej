@@ -1,0 +1,20 @@
+diff a/crates/rtd-core/src/consensus_handler.rs b/crates/rtd-core/src/consensus_handler.rs	(rejected hunks)
+@@ -195,10 +195,14 @@ impl ConsensusHandlerInitializer {
+             let checkpoint_interval = config.min_checkpoint_interval_ms_as_option().unwrap_or(0);
+             let round_interval = config.random_beacon_min_round_interval_ms();
+             if config.random_beacon() && round_interval < checkpoint_interval {
+-                warn!(
+-                    random_round_interval_ms = round_interval,
+-                    min_checkpoint_interval_ms = checkpoint_interval,
+-                    "Randomness rounds are at least as frequent as checkpoints; the checkpoint queue                      will not drain and quarantined consensus output will not be released"
++                // Refuse to start instead of running with a configuration that silently freezes the
++                // chain's durable progress: every checkpoint would carry a randomness chunk, the
++                // checkpoint queue would never drain, quarantined output would never be released, and
++                // everything persisted on release (consensus watermarks, DKG output, randomness
++                // cursor) would stop advancing while checkpoints kept flowing.
++                panic!(
++                    "randomness round interval ({}ms) must not be shorter than the checkpoint interval ({}ms): rounds at least as frequent as checkpoints starve quarantine release",
++                    round_interval, checkpoint_interval
+                 );
+             }
+         }

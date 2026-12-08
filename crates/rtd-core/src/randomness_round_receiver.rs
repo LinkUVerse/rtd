@@ -295,6 +295,29 @@ impl RandomnessRoundReceiver {
         // which cannot necessarily be reconstructed again later. Therefore we must immediately
         // persist this transaction. If we crash before its outputs are committed, this
         // ensures we will be able to re-execute it.
+        // Diagnostics: a randomness round completes only when the effects of this transaction exist.
+        // Whether the transaction is already executed, already mapped to this key, or entirely new
+        // distinguishes "waiting for something that will never run" from "waiting for work in flight"
+        // and cannot be told apart from the outside.
+        {
+            let reader = self.authority_state.get_transaction_cache_reader();
+            let effects_present = reader.get_executed_effects(&digest).is_some();
+            let mapped_digest = epoch_store.tx_key_to_digest(&key);
+            static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            use std::sync::atomic::Ordering;
+            let n = PROBE.fetch_add(1, Ordering::Relaxed);
+            if n % 100 == 0 || effects_present {
+                info!(
+                    randomness_round = round.0,
+                    ?digest,
+                    effects_already_present = effects_present,
+                    ?mapped_digest,
+                    digest_matches_mapping = mapped_digest == Some(digest),
+                    "Randomness round receiver probe"
+                );
+            }
+        }
+
         self.authority_state
             .get_cache_commit()
             .persist_transaction(&transaction);

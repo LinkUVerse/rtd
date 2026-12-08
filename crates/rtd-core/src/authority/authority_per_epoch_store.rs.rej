@@ -1,0 +1,87 @@
+diff a/crates/rtd-core/src/authority/authority_per_epoch_store.rs b/crates/rtd-core/src/authority/authority_per_epoch_store.rs	(rejected hunks)
+@@ -2372,6 +2372,7 @@ impl AuthorityPerEpochStore {
+         let seq = *checkpoint.sequence_number();
+ 
+         let mut quarantine = self.consensus_quarantine.write();
++        let randomness_cursor = quarantine.pending_randomness_cursor();
+         let executed_height =
+             quarantine.update_highest_executed_checkpoint(seq, self, &mut batch)?;
+         if let Some(durable_commit) = quarantine.take_pending_durable_commit() {
+@@ -2392,6 +2393,21 @@ impl AuthorityPerEpochStore {
+         };
+         if let Some(summary) = executed_height {
+             self.record_executed_checkpoint_watermarks(&mut batch, seq, summary)?;
++            // Persist the randomness round cursor with the executed checkpoint instead of waiting for
++            // a quarantine release. Release is gated on the checkpoint queue being drained, which the
++            // deferred randomness roots themselves keep from ever happening, so the cursor used to
++            // freeze at the beginning of the epoch and a restart resumed generation from round 1.
++            if let Some((round, commit_timestamp)) = randomness_cursor {
++                let tables = self.tables();
++                batch.insert_batch(
++                    &tables.randomness_next_round,
++                    [(SINGLETON_KEY, &round)],
++                )?;
++                batch.insert_batch(
++                    &tables.randomness_last_round_timestamp,
++                    [(SINGLETON_KEY, &commit_timestamp)],
++                )?;
++            }
+             // The recovery manifest is the single record a restart trusts. It is written here, in
+             // the executed-checkpoint batch, so it can never describe a checkpoint that has not
+             // actually executed, and the three watermarks it carries cannot disagree.
+@@ -3636,25 +3652,49 @@ impl AuthorityPerEpochStore {
+     /// Upper bound on quarantined (built but not executed) consensus output. Beyond this, a crash
+     /// would have to replay an unbounded tail, so user transactions are paused instead. System
+     /// transactions are never paused: certification travels through consensus.
+-    const CONSENSUS_BACKLOG_LIMIT: usize = 20_000;
+-    const CONSENSUS_BACKLOG_RESUME: usize = 10_000;
++    ///
++    /// Defaults bound the recovery tail at roughly twenty thousand commits. Both bounds are
++    /// overridable so the throttle can be exercised on purpose (a smaller bound reaches the limit in
++    /// minutes instead of hours, which is the only practical way to verify the behaviour).
++    const DEFAULT_CONSENSUS_BACKLOG_LIMIT: usize = 20_000;
++    const DEFAULT_CONSENSUS_BACKLOG_RESUME: usize = 10_000;
++
++    fn consensus_backlog_limit() -> usize {
++        std::env::var("RTD_CONSENSUS_BACKLOG_LIMIT")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .filter(|v| *v > 0)
++            .unwrap_or(Self::DEFAULT_CONSENSUS_BACKLOG_LIMIT)
++    }
++
++    fn consensus_backlog_resume() -> usize {
++        std::env::var("RTD_CONSENSUS_BACKLOG_RESUME")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .filter(|v| *v > 0)
++            .unwrap_or_else(|| {
++                // Keep hysteresis meaningful even when only the limit is overridden.
++                Self::consensus_backlog_limit().saturating_div(2).max(1)
++            })
++            .min(Self::consensus_backlog_limit())
++    }
+ 
+     /// Updates the backlog gate with hysteresis. Called on every push into the quarantine.
+     pub(crate) fn update_consensus_backlog(&self, queued_outputs: usize) {
+         use std::sync::atomic::Ordering;
+         let over = self.consensus_backlog_over_limit.load(Ordering::Relaxed);
+-        if !over && queued_outputs > Self::CONSENSUS_BACKLOG_LIMIT {
++        if !over && queued_outputs > Self::consensus_backlog_limit() {
+             self.consensus_backlog_over_limit.store(true, Ordering::Relaxed);
+             warn!(
+                 queued_outputs,
+-                limit = Self::CONSENSUS_BACKLOG_LIMIT,
++                limit = Self::consensus_backlog_limit(),
+                 "Consensus backlog over the safety bound; pausing user transaction admission"
+             );
+-        } else if over && queued_outputs < Self::CONSENSUS_BACKLOG_RESUME {
++        } else if over && queued_outputs < Self::consensus_backlog_resume() {
+             self.consensus_backlog_over_limit.store(false, Ordering::Relaxed);
+             info!(
+                 queued_outputs,
+-                resume_below = Self::CONSENSUS_BACKLOG_RESUME,
++                resume_below = Self::consensus_backlog_resume(),
+                 "Consensus backlog back under the safety bound; resuming user transaction admission"
+             );
+         }

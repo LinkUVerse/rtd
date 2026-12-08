@@ -596,6 +596,13 @@ impl ConsensusOutputQuarantine {
 impl ConsensusOutputQuarantine {
     /// Update the highest executed checkpoint and commit any data which is now
     /// below the watermark.
+    pub(super) fn pending_randomness_cursor(&self) -> Option<(RandomnessRound, TimestampMs)> {
+        self.output_queue
+            .iter()
+            .rev()
+            .find_map(|output| output.next_randomness_round)
+    }
+
     pub(super) fn update_highest_executed_checkpoint(
         &mut self,
         checkpoint: CheckpointSequenceNumber,
