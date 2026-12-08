@@ -687,7 +687,7 @@ pub(crate) mod address_balances_query {
         repr: String,
     }
 
-    /// Coin types (the inner `T`, e.g. `0x2::rtd::RTD`) for which `address` has a non-zero
+    /// Coin types (the inner `T`, e.g. `0x2::sui::SUI`) for which `address` has a non-zero
     /// accumulator balance at `checkpoint`.
     ///
     /// Rows with a zero or absent `addressBalance` are dropped, because the connection reports a

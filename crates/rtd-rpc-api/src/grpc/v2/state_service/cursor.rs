@@ -573,7 +573,7 @@ mod tests {
                 checkpoint: 0,
                 key: StateCursorKey::Balances {
                     owner: addr(1),
-                    coin_type: tag("0x2::rtd::RTD"),
+                    coin_type: tag("0x2::sui::SUI"),
                 },
             },
             StateCursor {
@@ -581,7 +581,7 @@ mod tests {
                 key: StateCursorKey::OwnedObjects {
                     owner: OwnedObjectOwner::Address(addr(2)),
                     key: OwnedObjectKey {
-                        object_type: tag("0x2::coin::Coin<0x2::rtd::RTD>"),
+                        object_type: tag("0x2::coin::Coin<0x2::sui::SUI>"),
                         balance: Some(1_000),
                         object_id: ObjectID::from_single_byte(3),
                     },
@@ -614,7 +614,7 @@ mod tests {
                 key: StateCursorKey::OwnedObjects {
                     owner: OwnedObjectOwner::Immutable,
                     key: OwnedObjectKey {
-                        object_type: tag("0x2::coin::CoinMetadata<0x2::rtd::RTD>"),
+                        object_type: tag("0x2::coin::CoinMetadata<0x2::sui::SUI>"),
                         balance: None,
                         object_id: ObjectID::from_single_byte(7),
                     },
@@ -637,7 +637,7 @@ mod tests {
                     key: DynamicFieldKey {
                         parent: ObjectID::from_single_byte(8),
                         field_id: ObjectID::from_single_byte(11),
-                        object_type: tag("0x2::coin::Coin<0x2::rtd::RTD>"),
+                        object_type: tag("0x2::coin::Coin<0x2::sui::SUI>"),
                         balance: Some(500),
                     },
                 },
@@ -658,7 +658,7 @@ mod tests {
                         12,
                     ))),
                     key: OwnedObjectKey {
-                        object_type: tag("0x2::coin::Coin<0x2::rtd::RTD>"),
+                        object_type: tag("0x2::coin::Coin<0x2::sui::SUI>"),
                         balance: Some(1_000),
                         object_id: ObjectID::from_single_byte(13),
                     },
@@ -773,7 +773,7 @@ mod tests {
             for _ in 0..vector_layers {
                 inner = TypeTag::Vector(Box::new(inner));
             }
-            let mut base = tag("0x2::coin::Coin<0x2::rtd::RTD>");
+            let mut base = tag("0x2::coin::Coin<0x2::sui::SUI>");
             base.type_params = vec![inner];
             base
         };
@@ -823,7 +823,7 @@ mod tests {
         let other = addr(8);
         let legacy = LegacyBalance {
             owner,
-            coin_type: tag("0x2::rtd::RTD"),
+            coin_type: tag("0x2::sui::SUI"),
         };
         let bytes = bcs::to_bytes(&legacy).unwrap();
 
@@ -891,7 +891,7 @@ mod tests {
             checkpoint: 10,
             key: StateCursorKey::Balances {
                 owner,
-                coin_type: tag("0x2::rtd::RTD"),
+                coin_type: tag("0x2::sui::SUI"),
             },
         }
         .encode();
@@ -911,7 +911,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pin, Some(PinSource::AtCheckpoint(10)));
-        assert_eq!(lower, Bound::Excluded(tag("0x2::rtd::RTD")));
+        assert_eq!(lower, Bound::Excluded(tag("0x2::sui::SUI")));
 
         // Without at_checkpoint, pinned CursorToken pins with PinSource::Cursor.
         let (pin, _) = decode_page_token::<LegacyBalance, StructTag, _, _, _>(

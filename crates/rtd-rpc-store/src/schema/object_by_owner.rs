@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn iter_with_type_filter_narrows_to_matching_objects() {
         // All gas-coin test objects share the same Move type
-        // (`0x2::coin::Coin<0x2::rtd::RTD>`). A `TypeFilter::Type`
+        // (`0x2::coin::Coin<0x2::sui::SUI>`). A `TypeFilter::Type`
         // pointing at that type should return every one of them;
         // a `TypeFilter::Type` at a different type should return
         // none.

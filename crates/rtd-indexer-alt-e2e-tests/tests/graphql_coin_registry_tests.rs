@@ -110,7 +110,7 @@ async fn test_rtd() {
     let mut cluster = FullCluster::new().await.unwrap();
     cluster.create_checkpoint().await;
 
-    let metadata = query_metadata(&cluster, "0x2::rtd::RTD").await;
+    let metadata = query_metadata(&cluster, "0x2::sui::SUI").await;
     assert_debug_snapshot!(metadata, @r###"
     CoinMetadataResponse {
         name: "Rtd",

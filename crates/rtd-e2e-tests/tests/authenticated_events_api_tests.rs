@@ -1247,7 +1247,7 @@ async fn authenticated_events_multiple_commits_per_checkpoint() {
         rtd_types::RTD_FRAMEWORK_PACKAGE_ID,
         move_core_types::identifier::Identifier::new("coin").unwrap(),
         move_core_types::identifier::Identifier::new("send_funds").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![coin, recipient_arg],
     );
     let deposit_tx = TransactionData::new(

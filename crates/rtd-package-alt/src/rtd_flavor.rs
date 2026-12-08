@@ -196,7 +196,9 @@ impl MoveFlavor for RtdFlavor {
                 latest_system_packages()
             }
         };
-        let sha = &packages.git_revision;
+        // A dirty worktree appends "-dirty" to the revision, which is not a 40-hex SHA and
+        // would panic the GitSha conversion below. Strip it so local builds behave like CI.
+        let sha = packages.git_revision.trim_end_matches("-dirty").to_string();
         // filter out the packages that we want to skip
         let pkgs = packages
             .packages

@@ -206,7 +206,7 @@ mod tests {
     fn get_balance_at_checkpoint_reads_snapshot_not_current_state() {
         let (store, service) = TestStateStore::open(5);
         let owner = test_address(1);
-        let rtd = struct_tag("0x2::rtd::RTD");
+        let rtd = struct_tag("0x2::sui::SUI");
 
         store.add_balance(owner, rtd.clone(), 100, 25);
         store.take_snapshot(1);
@@ -215,7 +215,7 @@ mod tests {
         // Current state advances past latest snapshot.
         store.add_balance(owner, rtd, 1_000, 0);
 
-        let at_1 = get_balance(&service, req(owner, "0x2::rtd::RTD", Some(1)))
+        let at_1 = get_balance(&service, req(owner, "0x2::sui::SUI", Some(1)))
             .unwrap()
             .balance
             .unwrap();
@@ -223,13 +223,13 @@ mod tests {
         assert_eq!(at_1.coin_balance, Some(100));
         assert_eq!(at_1.address_balance, Some(25));
 
-        let at_2 = get_balance(&service, req(owner, "0x2::rtd::RTD", Some(2)))
+        let at_2 = get_balance(&service, req(owner, "0x2::sui::SUI", Some(2)))
             .unwrap()
             .balance
             .unwrap();
         assert_eq!(at_2.balance, Some(185));
 
-        let current = get_balance(&service, req(owner, "0x2::rtd::RTD", None))
+        let current = get_balance(&service, req(owner, "0x2::sui::SUI", None))
             .unwrap()
             .balance
             .unwrap();
@@ -241,7 +241,7 @@ mod tests {
         let (store, service) = TestStateStore::open(2);
         let alice = test_address(1);
         let bob = test_address(2);
-        let rtd = struct_tag("0x2::rtd::RTD");
+        let rtd = struct_tag("0x2::sui::SUI");
         let usdc = struct_tag("0xa::usdc::USDC");
 
         store.add_balance(alice, rtd.clone(), 10, 0);
@@ -254,10 +254,10 @@ mod tests {
 
         let mut batch = BatchGetBalancesRequest::default();
         batch.requests = vec![
-            req(alice, "0x2::rtd::RTD", Some(2)),
-            req(bob, "0x2::rtd::RTD", Some(2)),
-            req(alice, "0x2::rtd::RTD", Some(3)),
-            req(alice, "0x2::rtd::RTD", None),
+            req(alice, "0x2::sui::SUI", Some(2)),
+            req(bob, "0x2::sui::SUI", Some(2)),
+            req(alice, "0x2::sui::SUI", Some(3)),
+            req(alice, "0x2::sui::SUI", None),
             req(alice, &usdc.to_canonical_string(true), Some(3)),
         ];
         let resp = batch_get_balances(&service, batch).unwrap();
@@ -266,7 +266,7 @@ mod tests {
 
         // Accepts 200+ items.
         let mut two_hundred = BatchGetBalancesRequest::default();
-        two_hundred.requests = vec![req(alice, "0x2::rtd::RTD", Some(3)); 250];
+        two_hundred.requests = vec![req(alice, "0x2::sui::SUI", Some(3)); 250];
         assert_eq!(
             batch_get_balances(&service, two_hundred)
                 .unwrap()
@@ -277,7 +277,7 @@ mod tests {
 
         // Rejects batches above MAX_BATCH_REQUESTS.
         let mut too_many = BatchGetBalancesRequest::default();
-        too_many.requests = vec![req(alice, "0x2::rtd::RTD", None); MAX_BATCH_REQUESTS + 1];
+        too_many.requests = vec![req(alice, "0x2::sui::SUI", None); MAX_BATCH_REQUESTS + 1];
         assert_eq!(
             batch_get_balances(&service, too_many).unwrap_err().code(),
             tonic::Code::InvalidArgument
@@ -286,15 +286,15 @@ mod tests {
         // Any per-item refusal fails the whole batch.
         let mut below = BatchGetBalancesRequest::default();
         below.requests = vec![
-            req(alice, "0x2::rtd::RTD", Some(3)),
-            req(alice, "0x2::rtd::RTD", Some(1)),
+            req(alice, "0x2::sui::SUI", Some(3)),
+            req(alice, "0x2::sui::SUI", Some(1)),
         ];
         assert_below_serving_floor_error(batch_get_balances(&service, below).unwrap_err(), 2);
 
         let mut above = BatchGetBalancesRequest::default();
         above.requests = vec![
-            req(alice, "0x2::rtd::RTD", Some(3)),
-            req(alice, "0x2::rtd::RTD", Some(4)),
+            req(alice, "0x2::sui::SUI", Some(3)),
+            req(alice, "0x2::sui::SUI", Some(4)),
         ];
         assert_above_latest_available_error(
             batch_get_balances(&service, above).unwrap_err(),
@@ -306,7 +306,7 @@ mod tests {
         // Malformed item fails with INVALID_ARGUMENT even if another item is out of range.
         let mut malformed = BatchGetBalancesRequest::default();
         malformed.requests = vec![
-            req(alice, "0x2::rtd::RTD", Some(99)),
+            req(alice, "0x2::sui::SUI", Some(99)),
             GetBalanceRequest::default(),
         ];
         assert_eq!(
@@ -317,7 +317,7 @@ mod tests {
         // Window 0 refuses pinned item with NOT_SERVED_HERE (disabled_by_config).
         let (_store0, service0) = TestStateStore::open(0);
         let mut disabled = BatchGetBalancesRequest::default();
-        disabled.requests = vec![req(alice, "0x2::rtd::RTD", Some(1))];
+        disabled.requests = vec![req(alice, "0x2::sui::SUI", Some(1))];
         assert_not_served_here(
             batch_get_balances(&service0, disabled).unwrap_err(),
             NotServedHereCause::DisabledByConfig,

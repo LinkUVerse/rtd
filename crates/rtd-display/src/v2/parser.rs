@@ -1735,7 +1735,7 @@ mod tests {
                | vector<u16>[4u16, 5u16]
                | vector<u32>
                | vector<u64>[]
-               | vector<0x2::coin::Coin<0x2::rtd::RTD>>
+               | vector<0x2::coin::Coin<0x2::sui::SUI>>
                }"#,
         );
 
@@ -1804,7 +1804,7 @@ mod tests {
                         root: Some(L::Vector(Box::new(Vector {
                             offset: 142,
                             type_: Some(
-                                TypeTag::from_str("0x2::coin::Coin<0x2::rtd::RTD>").unwrap()
+                                TypeTag::from_str("0x2::coin::Coin<0x2::sui::SUI>").unwrap()
                             ),
                             elements: vec![],
                         }))),
@@ -1820,7 +1820,7 @@ mod tests {
     fn test_metering_datatypes() {
         let (nodes, loads, strands) = nodes_and_loads(
             r#"{ 0x1::string::String(42u64, 'foo', vector[1u256, 2u256, 3u256])
-               | 0x2::coin::Coin<0x2::rtd::RTD>::Foo#1 { balance: 100u64 } }"#,
+               | 0x2::coin::Coin<0x2::sui::SUI>::Foo#1 { balance: 100u64 } }"#,
         );
 
         assert_eq!(nodes, 22);
@@ -1869,7 +1869,7 @@ mod tests {
                     },
                     C {
                         root: Some(L::Enum(Box::new(Enum {
-                            type_: StructTag::from_str("0x2::coin::Coin<0x2::rtd::RTD>").unwrap(),
+                            type_: StructTag::from_str("0x2::coin::Coin<0x2::sui::SUI>").unwrap(),
                             variant_name: Some("Foo"),
                             variant_index: 1,
                             fields: Fields::Named(vec![(
@@ -2049,7 +2049,7 @@ mod tests {
     fn test_struct_positional_literals() {
         assert_snapshot!(strands(
             "{ 0x1::string::String(42u64, 'foo', vector[1u256, 2u256, 3u256]) \
-             | 0x2::coin::Coin<0x2::rtd::RTD> (true, 100u32,) }"
+             | 0x2::coin::Coin<0x2::sui::SUI> (true, 100u32,) }"
         ));
     }
 
@@ -2057,7 +2057,7 @@ mod tests {
     fn test_struct_named_literals() {
         assert_snapshot!(strands(
             "{ 0x1::string::String { length: 42u64, value: 'foo', data: vector[1u128, 2u128, 3u128], } \
-             | 0x2::coin::Coin<0x2::rtd::RTD> { is_locked: true, amount: 100u32 } }"
+             | 0x2::coin::Coin<0x2::sui::SUI> { is_locked: true, amount: 100u32 } }"
         ));
     }
 
@@ -2081,7 +2081,7 @@ mod tests {
 
     #[test]
     fn test_struct_literal_whitespace() {
-        assert_snapshot!(strands(r#"{0x1 :: coin :: Coin<0x2::rtd::RTD>()}"#));
+        assert_snapshot!(strands(r#"{0x1 :: coin :: Coin<0x2::sui::SUI>()}"#));
     }
 
     #[test]
@@ -2093,8 +2093,8 @@ mod tests {
     fn test_nested_datatype() {
         assert_snapshot!(strands(
             r#"{
-                0x1::option::Option<0x2::coin::Coin<0x2::rtd::RTD>>::Some#1(
-                    0x2::coin::Coin<0x2::rtd::RTD> {
+                0x1::option::Option<0x2::coin::Coin<0x2::sui::SUI>>::Some#1(
+                    0x2::coin::Coin<0x2::sui::SUI> {
                         balance: 100u64
                     }
                 )
@@ -2121,7 +2121,7 @@ mod tests {
         assert_snapshot!(strands(
             "{ vector<vector<u8>> \
              | vector<0x1::string::String> \
-             | vector<0x2::coin::Coin< 0x2::rtd::RTD >> \
+             | vector<0x2::coin::Coin< 0x2::sui::SUI >> \
              | vector<3::validator::Validator> }"
         ));
     }

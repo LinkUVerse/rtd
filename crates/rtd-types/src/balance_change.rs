@@ -306,7 +306,7 @@ mod tests {
     }
 
     fn rtd_balance_type() -> TypeTag {
-        Balance::type_tag("0x2::rtd::RTD".parse().unwrap())
+        Balance::type_tag("0x2::sui::SUI".parse().unwrap())
     }
 
     fn custom_coin_type() -> TypeTag {
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(result[0].address, address);
         assert_eq!(
             result[0].coin_type,
-            "0x2::rtd::RTD".parse::<TypeTag>().unwrap()
+            "0x2::sui::SUI".parse::<TypeTag>().unwrap()
         );
         assert_eq!(result[0].amount, -1000);
     }
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(result[0].address, address);
         assert_eq!(
             result[0].coin_type,
-            "0x2::rtd::RTD".parse::<TypeTag>().unwrap()
+            "0x2::sui::SUI".parse::<TypeTag>().unwrap()
         );
         assert_eq!(result[0].amount, -1000);
     }
@@ -740,7 +740,7 @@ mod tests {
 
         let rtd_change = result
             .iter()
-            .find(|c| c.coin_type == "0x2::rtd::RTD".parse::<TypeTag>().unwrap())
+            .find(|c| c.coin_type == "0x2::sui::SUI".parse::<TypeTag>().unwrap())
             .unwrap();
         let custom_change = result.iter().find(|c| c.coin_type == custom_type).unwrap();
 

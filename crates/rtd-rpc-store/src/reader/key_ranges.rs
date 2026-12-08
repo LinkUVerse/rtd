@@ -558,13 +558,13 @@ mod tests {
     #[test]
     fn type_without_params_matches_every_instantiation() {
         let any_coin: StructTypePattern = "0x2::coin::Coin".parse().unwrap();
-        let rtd_coin: StructTypePattern = "0x2::coin::Coin<0x2::rtd::RTD>".parse().unwrap();
+        let rtd_coin: StructTypePattern = "0x2::coin::Coin<0x2::sui::SUI>".parse().unwrap();
         let usdc = struct_tag("0x2::coin::Coin<0xa::usdc::USDC>");
         assert!(struct_pattern_matches(&any_coin, &usdc));
         assert!(!struct_pattern_matches(&rtd_coin, &usdc));
         assert!(!struct_pattern_matches(
             &any_coin,
-            &struct_tag("0x2::coin::CoinMetadata<0x2::rtd::RTD>")
+            &struct_tag("0x2::coin::CoinMetadata<0x2::sui::SUI>")
         ));
     }
 
@@ -619,7 +619,7 @@ mod tests {
         ));
         assert!(!dynamic_field_filter_matches(
             &inline_value,
-            &struct_tag("0x2::coin::Coin<0x2::rtd::RTD>")
+            &struct_tag("0x2::coin::Coin<0x2::sui::SUI>")
         ));
     }
 
@@ -635,7 +635,7 @@ mod tests {
         };
         assert!(!object_filter_matches(
             &filter,
-            &struct_tag("0x2::coin::Coin<0x2::rtd::RTD>")
+            &struct_tag("0x2::coin::Coin<0x2::sui::SUI>")
         ));
         assert!(!object_filter_matches(
             &filter,
@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn struct_type_tag_variant_matches_bcs() {
-        let tag = TypeTag::Struct(Box::new(struct_tag("0x2::rtd::RTD")));
+        let tag = TypeTag::Struct(Box::new(struct_tag("0x2::sui::SUI")));
         assert_eq!(bcs::to_bytes(&tag).unwrap()[0], TYPE_TAG_STRUCT_VARIANT);
     }
 
@@ -699,13 +699,13 @@ mod tests {
         ];
 
         let object_types: Vec<StructTag> = [
-            "0x2::coin::Coin<0x2::rtd::RTD>",
+            "0x2::coin::Coin<0x2::sui::SUI>",
             "0x2::coin::Coin<0xa::usdc::USDC>",
-            "0x2::coin::CoinMetadata<0x2::rtd::RTD>",
+            "0x2::coin::CoinMetadata<0x2::sui::SUI>",
             "0x2::kiosk::KioskOwnerCap",
             "0x2::kiosk::Kiosk",
             "0xd22b::rtdns_registration::RtdnsRegistration",
-            "0xabc::m::Thing<0x2::coin::Coin<0x2::rtd::RTD>>",
+            "0xabc::m::Thing<0x2::coin::Coin<0x2::sui::SUI>>",
             "0xff::m::T",
         ]
         .into_iter()
@@ -728,7 +728,7 @@ mod tests {
 
         let object_filters: Vec<OwnedObjectFilter> = vec![
             OwnedObjectFilter::object_type(struct_tag("0x2::coin::Coin")),
-            OwnedObjectFilter::object_type(struct_tag("0x2::coin::Coin<0x2::rtd::RTD>")),
+            OwnedObjectFilter::object_type(struct_tag("0x2::coin::Coin<0x2::sui::SUI>")),
             OwnedObjectFilter {
                 terms: vec![vec![
                     literal(true, "0x2::coin::Coin".parse().unwrap()),

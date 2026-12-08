@@ -1014,7 +1014,7 @@ async fn test_package_resolver_finds_newly_published_package() {
 
 /// Verifies that `outputState.asMoveObject.contents.json` is populated for objects
 /// created by a simulated transaction. Covers both the system-package case (gas coin
-/// of type `0x2::rtd::RTD`) and the newly-published-package case (`SimpleObject`
+/// of type `0x2::sui::SUI`) and the newly-published-package case (`SimpleObject`
 /// defined in the package this same transaction publishes, which requires the
 /// scope's package resolver to consult execution context).
 #[tokio::test]
@@ -1161,11 +1161,11 @@ async fn test_simulate_transaction_balance_changes() {
         balance_changes,
         vec![
             (
-                "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
                 "-3976000"
             ),
             (
-                "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
                 "1000000"
             ),
         ]

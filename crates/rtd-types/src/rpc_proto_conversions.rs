@@ -3989,7 +3989,7 @@ mod tests {
 
         let address = AccumulatorAddress::new(
             RtdAddress::random_for_testing_only(),
-            "0x2::balance::Balance<0x2::rtd::RTD>".parse().unwrap(),
+            "0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap(),
         );
         let values = [
             AccumulatorValue::Integer(u64::MAX),

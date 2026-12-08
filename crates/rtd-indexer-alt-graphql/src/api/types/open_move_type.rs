@@ -275,7 +275,7 @@ mod tests {
     fn instance_signature() {
         let signature = OpenMoveTypeSignature::from(S::Datatype(
             struct_key("0x2::coin::Coin"),
-            vec![S::Datatype(struct_key("0x2::rtd::RTD"), vec![])],
+            vec![S::Datatype(struct_key("0x2::sui::SUI"), vec![])],
         ));
 
         assert_snapshot!(format!("{signature:#?}"), @r###"
@@ -312,9 +312,9 @@ mod tests {
     fn instance_signature_repr() {
         let signature = OpenMoveTypeSignature::from(S::Datatype(
             struct_key("0x2::coin::Coin"),
-            vec![S::Datatype(struct_key("0x2::rtd::RTD"), vec![])],
+            vec![S::Datatype(struct_key("0x2::sui::SUI"), vec![])],
         ));
 
-        assert_snapshot!(format!("{signature}"), @"0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD>");
+        assert_snapshot!(format!("{signature}"), @"0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>");
     }
 }

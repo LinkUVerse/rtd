@@ -2771,7 +2771,7 @@ async fn test_address_balance_gas_payment_parsing() {
     let mut balance_change = BalanceChange::default();
     balance_change.address = Some(SENDER.to_string());
     balance_change.coin_type = Some(
-        "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD".to_string(),
+        "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI".to_string(),
     );
     balance_change.amount = Some("-1000".to_string());
     executed_transaction.balance_changes = vec![balance_change];

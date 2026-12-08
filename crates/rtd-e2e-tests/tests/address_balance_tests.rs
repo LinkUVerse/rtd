@@ -941,7 +941,7 @@ fn create_withdraw_balance_transaction(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("funds_accumulator").unwrap(),
         Identifier::new("withdrawal_split").unwrap(),
-        vec!["0x2::balance::Balance<0x2::rtd::RTD>".parse().unwrap()],
+        vec!["0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap()],
         vec![withdraw_arg, amount_arg],
     );
 
@@ -949,7 +949,7 @@ fn create_withdraw_balance_transaction(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("redeem_funds").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![split_withdraw_arg],
     );
 
@@ -1913,7 +1913,7 @@ async fn test_multiple_deposits_merged_in_effects() {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("send_funds").unwrap(),
-            vec!["0x2::rtd::RTD".parse().unwrap()],
+            vec!["0x2::sui::SUI".parse().unwrap()],
             vec![coin, recipient_arg],
         );
     }
@@ -1934,7 +1934,7 @@ async fn test_multiple_deposits_merged_in_effects() {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("funds_accumulator").unwrap(),
             Identifier::new("withdrawal_split").unwrap(),
-            vec!["0x2::balance::Balance<0x2::rtd::RTD>".parse().unwrap()],
+            vec!["0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap()],
             vec![withdraw_arg, amount_arg],
         );
 
@@ -1942,7 +1942,7 @@ async fn test_multiple_deposits_merged_in_effects() {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("redeem_funds").unwrap(),
-            vec!["0x2::rtd::RTD".parse().unwrap()],
+            vec!["0x2::sui::SUI".parse().unwrap()],
             vec![split_withdraw_arg],
         );
 
@@ -3340,7 +3340,7 @@ async fn test_address_balance_gas_merge_accumulator_events() {
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("send_funds").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![coin, recipient_arg],
     );
 
@@ -3852,7 +3852,7 @@ fn create_redeem_and_transfer_transaction(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("redeem_funds").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![withdrawal],
     );
 

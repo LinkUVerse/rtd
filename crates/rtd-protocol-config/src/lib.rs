@@ -3671,13 +3671,7 @@ impl ProtocolConfig {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.random_beacon = true;
                         cfg.random_beacon_reduction_lower_bound = Some(1600);
-                        // The DKG ceremony needs a handful of rounds to exchange messages and
-                        // confirmations. Measured on a local validator group, rounds advance far
-                        // faster than a ceremony completes: the party finished at commit round
-                        // 14247 after 4.1s, so a 3000-round deadline always fired first and disabled
-                        // randomness for the whole epoch. Keep the deadline generous but finite so a
-                        // genuinely stuck DKG is still abandoned.
-                        cfg.random_beacon_dkg_timeout_round = Some(100_000);
+                        cfg.random_beacon_dkg_timeout_round = Some(3000);
                         cfg.random_beacon_min_round_interval_ms = Some(150);
                     }
                     // Only enable consensus digest in consensus commit prologue in devnet.
@@ -3883,13 +3877,7 @@ impl ProtocolConfig {
                     if chain != Chain::Mainnet {
                         cfg.feature_flags.random_beacon = true;
                         cfg.random_beacon_reduction_lower_bound = Some(1600);
-                        // The DKG ceremony needs a handful of rounds to exchange messages and
-                        // confirmations. Measured on a local validator group, rounds advance far
-                        // faster than a ceremony completes: the party finished at commit round
-                        // 14247 after 4.1s, so a 3000-round deadline always fired first and disabled
-                        // randomness for the whole epoch. Keep the deadline generous but finite so a
-                        // genuinely stuck DKG is still abandoned.
-                        cfg.random_beacon_dkg_timeout_round = Some(100_000);
+                        cfg.random_beacon_dkg_timeout_round = Some(3000);
                         cfg.random_beacon_min_round_interval_ms = Some(200);
                     }
 
@@ -4049,10 +4037,7 @@ impl ProtocolConfig {
                     // Enable random beacon on mainnet.
                     cfg.feature_flags.random_beacon = true;
                     cfg.random_beacon_reduction_lower_bound = Some(1000);
-                    // Same reasoning as the earlier versions: the DKG ceremony needs more consensus
-                    // rounds than a fixed 3000-round deadline allows on a fast local group (measured
-                    // completion at commit round 8316-14247). Keep it generous but finite.
-                    cfg.random_beacon_dkg_timeout_round = Some(100_000);
+                    cfg.random_beacon_dkg_timeout_round = Some(3000);
                     cfg.random_beacon_min_round_interval_ms = Some(500);
 
                     // Turns on shared object congestion control on mainnet.

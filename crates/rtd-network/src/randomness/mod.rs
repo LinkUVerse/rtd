@@ -832,29 +832,6 @@ impl RandomnessEventLoop {
     }
 
     fn maybe_start_pending_tasks(&mut self) {
-        // Delivery-side probe: a round can only complete if this function is allowed to start a send
-        // task, which needs the DKG output *with shares*. Reporting the gate inputs distinguishes
-        // "rounds are never delivered" from "no shares, so this node can never sign" — both look
-        // identical as a frozen backlog.
-        {
-            static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            use std::sync::atomic::Ordering;
-            if PROBE.fetch_add(1, Ordering::Relaxed) % 200 == 0 {
-                info!(
-                    randomness_epoch = self.epoch,
-                    has_dkg_output = self.dkg_output.is_some(),
-                    dkg_has_shares = self
-                        .dkg_output
-                        .as_ref()
-                        .is_some_and(|o| o.shares.is_some()),
-                    highest_requested_round = ?self.highest_requested_round.get(&self.epoch),
-                    highest_completed_round = ?self.highest_completed_round.get(&self.epoch),
-                    known_peers = self.authority_info.len(),
-                    active_send_tasks = self.send_tasks.len(),
-                    "Randomness network send gate"
-                );
-            }
-        }
         let dkg_output = if let Some(dkg_output) = &self.dkg_output {
             dkg_output
         } else {

@@ -28,7 +28,7 @@ pub mod rtd_client_config;
 pub mod verify_personal_message_signature;
 pub mod wallet_context;
 
-pub const RTD_COIN_TYPE: &str = "0x2::rtd::RTD";
+pub const RTD_COIN_TYPE: &str = "0x2::sui::SUI";
 pub const RTD_LOCAL_NETWORK_URL: &str = "http://127.0.0.1:9000";
 pub const RTD_LOCAL_NETWORK_URL_0: &str = "http://0.0.0.0:9000";
 pub const RTD_LOCAL_NETWORK_GAS_URL: &str = "http://127.0.0.1:5003/v2/gas";

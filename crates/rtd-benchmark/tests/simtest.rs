@@ -2224,7 +2224,7 @@ mod test {
         // Gasless txs in the workload send RTD, which no chain allows by default.
         let _gasless_guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_gasless_allowed_token_types_for_testing(vec![(
-                "0x2::rtd::RTD".to_string(),
+                "0x2::sui::SUI".to_string(),
                 0,
             )]);
             config

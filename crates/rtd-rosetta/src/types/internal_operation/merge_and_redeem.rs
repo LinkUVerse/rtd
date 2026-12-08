@@ -953,7 +953,7 @@ pub fn merge_and_redeem_fss_pt(
         vec![system_state, redeem_target],
     ));
 
-    let rtd_type = rtd_types::TypeTag::from_str("0x2::rtd::RTD")?;
+    let rtd_type = rtd_types::TypeTag::from_str("0x2::sui::SUI")?;
 
     if let RedeemPlan::AtLeast { min_rtd, .. } = plan {
         let min_arg = builder.pure(*min_rtd)?;

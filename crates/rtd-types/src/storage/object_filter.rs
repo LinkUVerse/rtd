@@ -145,10 +145,10 @@ mod tests {
             },
         );
         assert_eq!(
-            "0x2::coin::Coin<0x2::rtd::RTD>"
+            "0x2::coin::Coin<0x2::sui::SUI>"
                 .parse::<StructTypePattern>()
                 .unwrap(),
-            StructTypePattern::Type(struct_tag("0x2::coin::Coin<0x2::rtd::RTD>")),
+            StructTypePattern::Type(struct_tag("0x2::coin::Coin<0x2::sui::SUI>")),
         );
         assert!("0x2::a::B::c".parse::<StructTypePattern>().is_err());
         assert!("0x2::kiosk<u8>".parse::<StructTypePattern>().is_err());

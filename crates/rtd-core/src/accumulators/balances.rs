@@ -7,7 +7,7 @@ use rtd_types::{
 };
 
 /// Get the balance for a given owner address (which can be a wallet or an object)
-/// and currency type (e.g. 0x2::rtd::RTD)
+/// and currency type (e.g. 0x2::sui::SUI)
 pub fn get_balance(
     owner: RtdAddress,
     runtime_object_resolver: &dyn RuntimeObjectResolver,

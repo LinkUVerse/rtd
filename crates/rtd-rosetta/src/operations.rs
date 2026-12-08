@@ -1530,7 +1530,7 @@ impl Operations {
             && tx.function() == "split_fungible_staked_rtd"
     }
 
-    /// Recognizes `0x2::coin::from_balance<0x2::rtd::RTD>` — the bridge step that
+    /// Recognizes `0x2::coin::from_balance<0x2::sui::SUI>` — the bridge step that
     /// wraps a `Balance<RTD>` from `redeem_fungible_staked_rtd` into a `Coin<RTD>`
     /// before transferring back to the sender.
     fn is_coin_from_balance_rtd_call(tx: &MoveCall) -> bool {
@@ -1552,7 +1552,7 @@ impl Operations {
         let Ok(parsed) = rtd_types::TypeTag::from_str(&tx.type_arguments[0]) else {
             return false;
         };
-        let Ok(expected) = rtd_types::TypeTag::from_str("0x2::rtd::RTD") else {
+        let Ok(expected) = rtd_types::TypeTag::from_str("0x2::sui::SUI") else {
             return false;
         };
         parsed == expected
@@ -1586,7 +1586,7 @@ impl Operations {
         let Ok(parsed) = rtd_types::TypeTag::from_str(&tx.type_arguments[0]) else {
             return false;
         };
-        let Ok(expected) = rtd_types::TypeTag::from_str("0x2::rtd::RTD") else {
+        let Ok(expected) = rtd_types::TypeTag::from_str("0x2::sui::SUI") else {
             return false;
         };
         parsed == expected
@@ -2849,7 +2849,7 @@ mod tests {
                 RTD_FRAMEWORK_PACKAGE_ID,
                 Identifier::new("coin").unwrap(),
                 Identifier::new("from_balance").unwrap(),
-                vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+                vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
                 vec![balance],
             ));
             let recipient_arg = builder.pure(recipient).unwrap();
@@ -3265,7 +3265,7 @@ mod tests {
             vec![],
             vec![first, other],
         ));
-        // Unrelated MoveCall (e.g., 0x2::rtd::transfer doesn't exist, so use any other function).
+        // Unrelated MoveCall (e.g., 0x2::sui::transfer doesn't exist, so use any other function).
         builder.command(NativeCommand::move_call(
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
@@ -3828,7 +3828,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![balance],
         ));
         // No TransferObjects → shape mismatch.
@@ -3855,7 +3855,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![balance],
         ));
         // TransferObjects recipient is NOT the sender.
@@ -3884,7 +3884,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![balance],
         ));
         // Add a second object to transfer — not the shape our parser accepts.
@@ -3928,7 +3928,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![balance],
         ));
         let sender_arg = builder.pure(sender).unwrap();
@@ -3987,7 +3987,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![balance],
         ));
         let sender_arg = builder.pure(sender).unwrap();
@@ -4029,7 +4029,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![balance],
         ));
         let sender_arg = builder.pure(sender).unwrap();
@@ -4140,7 +4140,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![balance],
         ));
         let sender_arg = builder.pure(sender).unwrap();
@@ -4270,7 +4270,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("balance").unwrap(),
             Identifier::new("zero").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![],
         ));
         let min_arg = builder.pure(0u64).unwrap();
@@ -4283,7 +4283,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("balance").unwrap(),
             Identifier::new("split").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![split_arg0, min_arg],
         ));
         let join_arg0 = if wire_join_to_redeem {
@@ -4300,7 +4300,7 @@ mod tests {
                 RTD_FRAMEWORK_PACKAGE_ID,
                 Identifier::new("balance").unwrap(),
                 Identifier::new("zero").unwrap(),
-                vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+                vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
                 vec![],
             ))
         };
@@ -4308,7 +4308,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("balance").unwrap(),
             Identifier::new("join").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![join_arg0, join_arg1],
         ));
         let from_balance_arg = if wire_from_balance_to_redeem {
@@ -4320,7 +4320,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![from_balance_arg],
         ));
         let sender_arg = builder.pure(sender).unwrap();
@@ -4402,21 +4402,21 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("balance").unwrap(),
             Identifier::new("split").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![nested, min_arg],
         ));
         builder.command(NativeCommand::move_call(
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("balance").unwrap(),
             Identifier::new("join").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![nested, split_balance],
         ));
         let coin = builder.command(NativeCommand::move_call(
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![nested],
         ));
         let sender_arg = builder.pure(sender).unwrap();
@@ -4445,7 +4445,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("from_balance").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![redeem],
         ));
         // Construct a different Coin<RTD> via `coin::zero<RTD>` and transfer
@@ -4455,7 +4455,7 @@ mod tests {
             RTD_FRAMEWORK_PACKAGE_ID,
             Identifier::new("coin").unwrap(),
             Identifier::new("zero").unwrap(),
-            vec![rtd_types::TypeTag::from_str("0x2::rtd::RTD").unwrap()],
+            vec![rtd_types::TypeTag::from_str("0x2::sui::SUI").unwrap()],
             vec![],
         ));
         let sender_arg = builder.pure(sender).unwrap();

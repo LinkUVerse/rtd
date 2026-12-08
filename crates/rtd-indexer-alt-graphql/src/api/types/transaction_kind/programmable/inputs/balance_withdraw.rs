@@ -23,7 +23,7 @@ pub struct BalanceWithdraw {
     /// How much to withdraw from the accumulator.
     pub reservation: Option<WithdrawalReservation>,
 
-    /// The type of the funds accumulator to withdraw from (e.g. `0x2::balance::Balance<0x2::rtd::RTD>`).
+    /// The type of the funds accumulator to withdraw from (e.g. `0x2::balance::Balance<0x2::sui::SUI>`).
     #[graphql(name = "type")]
     pub type_: Option<MoveType>,
 

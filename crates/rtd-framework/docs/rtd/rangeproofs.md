@@ -10,16 +10,16 @@ title: Module `rtd::rangeproofs`
 -  [Function `verify_bulletproofs_with_dst_ristretto255_internal`](#rtd_rangeproofs_verify_bulletproofs_with_dst_ristretto255_internal)
 
 
-<pre><code><b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
-<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
-<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
-<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
-<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
-<b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
+<pre><code><b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
 <b>use</b> <a href="../rtd/bcs.md#rtd_bcs">rtd::bcs</a>;
 <b>use</b> <a href="../rtd/group_ops.md#rtd_group_ops">rtd::group_ops</a>;
 <b>use</b> <a href="../rtd/hex.md#rtd_hex">rtd::hex</a>;
 <b>use</b> <a href="../rtd/ristretto255.md#rtd_ristretto255">rtd::ristretto255</a>;
+<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
+<b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
+<b>use</b> <a href="../std/option.md#std_option">std::option</a>;
+<b>use</b> <a href="../std/string.md#std_string">std::string</a>;
+<b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
 </code></pre>
 
 

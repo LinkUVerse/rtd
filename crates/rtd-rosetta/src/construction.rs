@@ -563,7 +563,7 @@ fn verify_pay_coin_currency<'a>(
     };
     let want = TypeTag::from_str(&currency.metadata.coin_type)
         .map_err(|e| Error::DataError(format!("invalid PayCoin currency coin_type: {e}")))?;
-    let rtd = TypeTag::from_str("0x2::rtd::RTD").expect("0x2::rtd::RTD is a valid type tag");
+    let rtd = TypeTag::from_str("0x2::sui::SUI").expect("0x2::sui::SUI is a valid type tag");
     let matched = moved_coin_types.into_iter().any(|ct| {
         TypeTag::from_str(ct)
             .map(|t| t == want && t != rtd)
@@ -606,20 +606,20 @@ mod tests {
         let aux = pay_coin(usdc);
 
         // Labelled coin present among the balance changes → ok.
-        assert!(verify_pay_coin_currency(&aux, ["0x2::rtd::RTD", usdc]).is_ok());
+        assert!(verify_pay_coin_currency(&aux, ["0x2::sui::SUI", usdc]).is_ok());
 
         // A different non-RTD coin moves (currency label disagrees with
         // reality) → reject.
-        let err = verify_pay_coin_currency(&aux, ["0x2::rtd::RTD", "0x9::other::OTHER"])
+        let err = verify_pay_coin_currency(&aux, ["0x2::sui::SUI", "0x9::other::OTHER"])
             .expect_err("mismatched currency must be rejected");
         assert!(format!("{err:?}").contains("does not match"));
 
         // Only RTD moves → reject.
-        assert!(verify_pay_coin_currency(&aux, ["0x2::rtd::RTD"]).is_err());
+        assert!(verify_pay_coin_currency(&aux, ["0x2::sui::SUI"]).is_err());
 
         // A PayCoin label that (wrongly) names RTD never matches — RTD is
         // explicitly excluded as a non-RTD delta.
-        assert!(verify_pay_coin_currency(&pay_coin("0x2::rtd::RTD"), ["0x2::rtd::RTD"]).is_err());
+        assert!(verify_pay_coin_currency(&pay_coin("0x2::sui::SUI"), ["0x2::sui::SUI"]).is_err());
 
         // Non-PayCoin aux data is a no-op regardless of balance changes.
         assert!(verify_pay_coin_currency(&AuxData::None, std::iter::empty()).is_ok());

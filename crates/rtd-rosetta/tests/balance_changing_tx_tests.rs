@@ -741,7 +741,7 @@ async fn get_balance(client: &mut GrpcClient, address: RtdAddress) -> u64 {
     let request = GetBalanceRequest::default()
         .with_owner(address.to_string())
         .with_coin_type(
-            "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD"
+            "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
                 .to_string(),
         );
 

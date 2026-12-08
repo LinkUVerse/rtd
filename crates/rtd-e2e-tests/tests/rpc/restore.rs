@@ -61,7 +61,7 @@ use test_cluster::TestCluster;
 use test_cluster::TestClusterBuilder;
 
 const RTD_COIN_TYPE: &str =
-    "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD";
+    "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI";
 
 /// How long to wait for the dedicated fullnode to sync and index a target
 /// checkpoint. A restore rebuilds the live cohort and backfills the

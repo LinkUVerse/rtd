@@ -134,6 +134,22 @@ impl ConsensusHandlerInitializer {
         backpressure_manager: Arc<BackpressureManager>,
         congestion_log_config: Option<CongestionLogConfig>,
     ) -> Self {
+        // Guard against a configuration that silently freezes durable progress: when randomness
+        // rounds run at least as often as checkpoints, every checkpoint carries a randomness
+        // chunk, the checkpoint queue never drains, quarantined output is never released and a
+        // restarted validator can never rejoin consensus. Fail fast instead.
+        {
+            let cfg = epoch_store.protocol_config();
+            if cfg.random_beacon() {
+                let round_interval = cfg.random_beacon_min_round_interval_ms();
+                let checkpoint_interval = cfg.min_checkpoint_interval_ms();
+                if round_interval <= checkpoint_interval {
+                    panic!(
+                        "randomness round interval ({round_interval}ms) must be longer than the                          checkpoint interval ({checkpoint_interval}ms); rounds at least as                          frequent freeze checkpoint progress and block restart recovery"
+                    );
+                }
+            }
+        }
         let congestion_logger =
             congestion_log_config.and_then(|config| match CongestionCommitLogger::new(&config) {
                 Ok(logger) => Some(Arc::new(Mutex::new(logger))),
@@ -1415,22 +1431,6 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             .notify_checkpoint()
             .expect("failed to notify checkpoint service");
 
-        {
-            // One-line probe: randomness rounds can only complete if a commit actually carries one
-            // and a manager exists to advance it. Both are invisible from the outside, so report the
-            // pair periodically instead of guessing from the frozen backlog.
-            static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            use std::sync::atomic::Ordering;
-            if PROBE.fetch_add(1, Ordering::Relaxed) % 200 == 0 {
-                info!(
-                    commit_index = commit_info.consensus_commit_ref.index,
-                    has_randomness_round = state.randomness_round.is_some(),
-                    ?state.randomness_round,
-                    has_randomness_manager = randomness_manager.is_some(),
-                    "Randomness round probe"
-                );
-            }
-        }
         if let Some(randomness_round) = state.randomness_round {
             randomness_manager
                 .as_ref()

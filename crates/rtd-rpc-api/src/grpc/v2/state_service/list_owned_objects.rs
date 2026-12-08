@@ -461,7 +461,7 @@ mod tests {
             test_object_id(5),
             1,
             Owner::Immutable,
-            struct_tag("0x2::coin::CoinMetadata<0x2::rtd::RTD>"),
+            struct_tag("0x2::coin::CoinMetadata<0x2::sui::SUI>"),
             dummy_struct_bytes(test_object_id(5), 5),
         ));
         store.take_snapshot(1);
@@ -551,7 +551,7 @@ mod tests {
     fn coin_ordering_reverse_and_size_limit_item_limit_end_reason() {
         let (store, service) = TestStateStore::open(5);
         let alice = test_address(0x10);
-        let rtd = struct_tag("0x2::rtd::RTD");
+        let rtd = struct_tag("0x2::sui::SUI");
         // Insert three RTD coins with balances 100, 500, 200.
         for (id, bal) in [(1u8, 100u64), (2, 500), (3, 200)] {
             store.put_object(make_coin_object(
@@ -624,7 +624,7 @@ mod tests {
             id,
             1,
             Owner::AddressOwner(alice),
-            struct_tag("0x2::rtd::RTD"),
+            struct_tag("0x2::sui::SUI"),
             50,
         );
         store.put_object(v1.clone());
@@ -634,7 +634,7 @@ mod tests {
             id,
             2,
             Owner::AddressOwner(alice),
-            struct_tag("0x2::rtd::RTD"),
+            struct_tag("0x2::sui::SUI"),
             99,
         );
         store.replace_object(&v1, v2);

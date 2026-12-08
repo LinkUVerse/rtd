@@ -32,7 +32,7 @@ async fn get_coin_info_rtd() {
 
     let mut grpc_client = get_grpc_client(&test_cluster).await;
 
-    let coin_type_sdk: TypeTag = "0x2::rtd::RTD".parse().unwrap();
+    let coin_type_sdk: TypeTag = "0x2::sui::SUI".parse().unwrap();
     let mut request = GetCoinInfoRequest::default();
     request.coin_type = Some(coin_type_sdk.to_string());
 

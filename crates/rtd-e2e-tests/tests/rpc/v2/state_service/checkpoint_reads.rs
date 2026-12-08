@@ -41,7 +41,7 @@ use crate::rpc::v2::assert_below_earliest_available;
 use crate::rpc::v2::error_info;
 
 const RTD_COIN_TYPE: &str =
-    "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD";
+    "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI";
 
 fn assert_not_served_here_disabled(status: &tonic::Status) {
     let status = status.rpc_status();

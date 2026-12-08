@@ -31,7 +31,7 @@ impl BalanceChange {
         Ok(Some(Address::with_address(self.scope.clone(), address)))
     }
 
-    /// The inner type of the coin whose balance has changed (e.g. `0x2::rtd::RTD`).
+    /// The inner type of the coin whose balance has changed (e.g. `0x2::sui::SUI`).
     async fn coin_type(&self) -> Result<Option<MoveType>, RpcError> {
         let coin_type = self
             .content

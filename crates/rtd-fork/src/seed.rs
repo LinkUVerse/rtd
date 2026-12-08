@@ -278,7 +278,7 @@ async fn resolve_address_balance_seed(
 
 /// Derive the object id of the accumulator field holding `address`'s balance of `coin_type`.
 ///
-/// `coin_type` arrives as the inner type (`0x2::rtd::RTD`), while the accumulator keys its fields
+/// `coin_type` arrives as the inner type (`0x2::sui::SUI`), while the accumulator keys its fields
 /// on the wrapped `0x2::balance::Balance<T>`, so the id is derived from the wrapped form.
 fn accumulator_field_id(address: RtdAddress, coin_type: &str) -> Result<ObjectID, Error> {
     let inner: TypeTag = coin_type
@@ -890,7 +890,7 @@ mod tests {
     async fn address_seed_pulls_in_the_accumulator_balance_field() {
         let server = MockServer::start().await;
         let owner = RtdAddress::random_for_testing_only();
-        let coin_type = "0x2::rtd::RTD";
+        let coin_type = "0x2::sui::SUI";
         let field_id =
             accumulator_field_id(owner, coin_type).expect("field id should derive for RTD");
         let field = Object::with_id_owner_version_for_testing(
@@ -966,7 +966,7 @@ mod tests {
             .mount(&server)
             .await;
         mock_address_objects(&server, 11, owner, &[]).await;
-        mock_address_balances(&server, 11, owner, &[("0x2::rtd::RTD", 0)]).await;
+        mock_address_balances(&server, 11, owner, &[("0x2::sui::SUI", 0)]).await;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let (store, _services) = test_data_store_with_remote(temp.path(), server.uri(), 11);
@@ -994,12 +994,12 @@ mod tests {
         let owner = RtdAddress::random_for_testing_only();
         let expected = AccumulatorValue::get_field_id(
             owner,
-            &Balance::type_tag("0x2::rtd::RTD".parse().unwrap()),
+            &Balance::type_tag("0x2::sui::SUI".parse().unwrap()),
         )
         .expect("wrapped balance type should key");
 
         assert_eq!(
-            accumulator_field_id(owner, "0x2::rtd::RTD").unwrap(),
+            accumulator_field_id(owner, "0x2::sui::SUI").unwrap(),
             *expected.inner(),
         );
         assert!(

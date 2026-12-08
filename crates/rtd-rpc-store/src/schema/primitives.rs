@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn struct_tag_with_nested_struct_param() {
-        // `Coin<0x2::rtd::RTD>`.
+        // `Coin<0x2::sui::SUI>`.
         round_trip_struct(struct_tag(
             2,
             "coin",
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn struct_tag_with_vector_of_struct_param() {
-        // `Bag<vector<0x2::rtd::RTD>>`.
+        // `Bag<vector<0x2::sui::SUI>>`.
         round_trip_struct(struct_tag(
             2,
             "bag",

@@ -1752,7 +1752,7 @@ async fn test_events_type() {
     let types = [
         "0x42::m::T",
         "0x42::m::U",
-        "0x42::m::T<0x2::rtd::RTD>",
+        "0x42::m::T<0x2::sui::SUI>",
         "0x42::n::T",
         "0x43::m::T",
     ];
@@ -1792,7 +1792,7 @@ async fn test_events_type() {
 
     // Exact generic instantiation.
     let by_instantiation =
-        all_event_positions(&cluster, &json!({ "type": "0x42::m::T<0x2::rtd::RTD>" })).await;
+        all_event_positions(&cluster, &json!({ "type": "0x42::m::T<0x2::sui::SUI>" })).await;
     assert_eq!(by_instantiation, positions(&[2]));
 }
 

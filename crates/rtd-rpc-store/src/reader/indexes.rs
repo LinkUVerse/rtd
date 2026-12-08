@@ -1419,9 +1419,9 @@ mod tests {
         // Kept objects sort before and after the coins.
         put(owner, "0x1::a::A", None, 1);
         for id in 10..60 {
-            put(owner, "0x2::coin::Coin<0x2::rtd::RTD>", Some(id as u64), id);
+            put(owner, "0x2::coin::Coin<0x2::sui::SUI>", Some(id as u64), id);
         }
-        put(owner, "0x2::coin::CoinMetadata<0x2::rtd::RTD>", None, 2);
+        put(owner, "0x2::coin::CoinMetadata<0x2::sui::SUI>", None, 2);
         for id in 60..70 {
             put(
                 owner,
@@ -1538,7 +1538,7 @@ mod tests {
             (dynamic_field("u64"), 6),
             // The value object of a dynamic object field, owned by its `Field`.
             (
-                rtd_types::parse_rtd_struct_tag("0x2::coin::Coin<0x2::rtd::RTD>").unwrap(),
+                rtd_types::parse_rtd_struct_tag("0x2::coin::Coin<0x2::sui::SUI>").unwrap(),
                 7,
             ),
         ];
@@ -2276,7 +2276,7 @@ mod tests {
         let (_dir, db, reader) = setup();
         let parent = ObjectID::from_single_byte(0xAA);
         let coin_type: move_core_types::language_storage::StructTag =
-            "0x2::coin::Coin<0x2::rtd::RTD>".parse().unwrap();
+            "0x2::coin::Coin<0x2::sui::SUI>".parse().unwrap();
         let rich = ObjectID::from_single_byte(0x01);
         let poor = ObjectID::from_single_byte(0x02);
 

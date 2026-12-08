@@ -29,15 +29,15 @@ Only available in devnet and testnet.
 -  [Function `g_neg`](#rtd_ristretto255_g_neg)
 
 
-<pre><code><b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
+<pre><code><b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
+<b>use</b> <a href="../rtd/bcs.md#rtd_bcs">rtd::bcs</a>;
+<b>use</b> <a href="../rtd/group_ops.md#rtd_group_ops">rtd::group_ops</a>;
+<b>use</b> <a href="../rtd/hex.md#rtd_hex">rtd::hex</a>;
+<b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
 <b>use</b> <a href="../std/bcs.md#std_bcs">std::bcs</a>;
 <b>use</b> <a href="../std/option.md#std_option">std::option</a>;
 <b>use</b> <a href="../std/string.md#std_string">std::string</a>;
 <b>use</b> <a href="../std/vector.md#std_vector">std::vector</a>;
-<b>use</b> <a href="../rtd/address.md#rtd_address">rtd::address</a>;
-<b>use</b> <a href="../rtd/bcs.md#rtd_bcs">rtd::bcs</a>;
-<b>use</b> <a href="../rtd/group_ops.md#rtd_group_ops">rtd::group_ops</a>;
-<b>use</b> <a href="../rtd/hex.md#rtd_hex">rtd::hex</a>;
 </code></pre>
 
 

@@ -36,7 +36,7 @@ pub(crate) struct ObjectFilter {
     /// - A package address: `0x2`,
     /// - A module: `0x2::coin`,
     /// - A fully-qualified name: `0x2::coin::Coin`,
-    /// - A type instantiation: `0x2::coin::Coin<0x2::rtd::RTD>`.
+    /// - A type instantiation: `0x2::coin::Coin<0x2::sui::SUI>`.
     pub type_: Option<TypeFilter>,
 }
 
@@ -207,7 +207,7 @@ mod tests {
         let rtd = ObjectFilter {
             owner_kind: None,
             owner: None,
-            type_: Some("0x2::coin::Coin<0x2::rtd::RTD>".parse().unwrap()),
+            type_: Some("0x2::coin::Coin<0x2::sui::SUI>".parse().unwrap()),
         };
 
         let token = ObjectFilter {
@@ -237,7 +237,7 @@ mod tests {
         let a_rtd = ObjectFilter {
             owner_kind: Some(OwnerKind::Address),
             owner: Some("0x1".parse().unwrap()),
-            type_: Some("0x2::coin::Coin<0x2::rtd::RTD>".parse().unwrap()),
+            type_: Some("0x2::coin::Coin<0x2::sui::SUI>".parse().unwrap()),
         };
 
         let o_coin = ObjectFilter {

@@ -3048,7 +3048,7 @@ mod tests {
         }
 
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
-        config.set_gasless_allowed_token_types_for_testing(vec![("0x2::rtd::RTD".to_string(), 0)]);
+        config.set_gasless_allowed_token_types_for_testing(vec![("0x2::sui::SUI".to_string(), 0)]);
         assert!(gasless_rtd_transfer_allowed(&config));
     }
 }

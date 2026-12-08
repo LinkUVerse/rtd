@@ -150,7 +150,7 @@ impl TestCaseImpl for StakingTest {
 
 impl StakingTest {
     /// Indexed total RTD balance (`StateService::GetBalance`, keyed on the inner
-    /// coin type `0x2::rtd::RTD`).
+    /// coin type `0x2::sui::SUI`).
     async fn rtd_balance(ctx: &TestContext, owner: RtdAddress) -> u128 {
         ctx.get_grpc_client()
             .get_balance(owner, &GAS::type_())
@@ -161,7 +161,7 @@ impl StakingTest {
     }
 
     /// Count of owned `Coin<RTD>` objects (`StateService::ListOwnedObjects`
-    /// filtered by the object type `Coin<0x2::rtd::RTD>`). Stream errors are
+    /// filtered by the object type `Coin<0x2::sui::SUI>`). Stream errors are
     /// propagated (not counted as objects), so an RPC or decoding failure fails
     /// the test rather than inflating the count.
     async fn rtd_coin_count(ctx: &TestContext, owner: RtdAddress) -> usize {

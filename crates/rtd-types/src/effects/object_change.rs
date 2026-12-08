@@ -228,7 +228,7 @@ mod tests {
     fn test_accumulator_address() -> AccumulatorAddress {
         AccumulatorAddress::new(
             RtdAddress::random_for_testing_only(),
-            "0x2::balance::Balance<0x2::rtd::RTD>".parse().unwrap(),
+            "0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap(),
         )
     }
 
@@ -453,7 +453,7 @@ mod tests {
         let addr = RtdAddress::random_for_testing_only();
         let addr1 = AccumulatorAddress::new(
             addr,
-            "0x2::balance::Balance<0x2::rtd::RTD>".parse().unwrap(),
+            "0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap(),
         );
         let addr2 = AccumulatorAddress::new(
             addr,
@@ -501,7 +501,7 @@ mod tests {
         use crate::effects::{APPROX_SIZE_OF_ACCUMULATOR_EVENT_DIGEST, TransactionEffects};
 
         for ty in [
-            "0x2::balance::Balance<0x2::rtd::RTD>".parse().unwrap(),
+            "0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap(),
             wide_type(8, 128),
             wide_type(16, 128),
         ] {

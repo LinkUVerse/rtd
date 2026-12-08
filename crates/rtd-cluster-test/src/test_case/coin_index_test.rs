@@ -465,10 +465,10 @@ impl CoinIndexTest {
         out
     }
 
-    /// RTD (`Coin<0x2::rtd::RTD>`) coins owned by `owner`.
+    /// RTD (`Coin<0x2::sui::SUI>`) coins owned by `owner`.
     ///
     /// NOTE: the owned-object filter is the *object* type `Coin<RTD>`
-    /// (`GasCoin::type_()`), not the coin's inner type `0x2::rtd::RTD`
+    /// (`GasCoin::type_()`), not the coin's inner type `0x2::sui::SUI`
     /// (`GAS::type_()`, which `GetBalance`/`ListBalances` use as their `T`).
     async fn rtd_coins(ctx: &TestContext, owner: RtdAddress) -> Vec<OwnedCoin> {
         Self::coins_of_type(ctx, owner, &GasCoin::type_()).await

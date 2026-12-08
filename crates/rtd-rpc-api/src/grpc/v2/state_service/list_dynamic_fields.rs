@@ -799,7 +799,7 @@ mod tests {
         let parent = test_object_id(0xBB);
         let rich = test_object_id(0x10);
         let poor = test_object_id(0x11);
-        let rtd_coin = struct_tag("0x2::rtd::RTD");
+        let rtd_coin = struct_tag("0x2::sui::SUI");
         store.put_object(
             crate::grpc::v2::state_service::test_support::make_coin_object(
                 rich,

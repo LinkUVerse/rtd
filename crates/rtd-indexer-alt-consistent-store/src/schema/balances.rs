@@ -14,7 +14,7 @@ pub(crate) struct Key {
     #[bincode(with_serde)]
     pub(crate) owner: RtdAddress,
 
-    /// The coin type e.g. for `0x2::coin::Coin<0x2::rtd::RTD>` this would be `0x2::rtd::RTD`.
+    /// The coin type e.g. for `0x2::coin::Coin<0x2::sui::SUI>` this would be `0x2::sui::SUI`.
     #[bincode(with_serde)]
     pub(crate) type_: TypeTag,
 }

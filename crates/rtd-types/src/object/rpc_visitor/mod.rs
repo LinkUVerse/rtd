@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn json_balance() {
-        let l = struct_!("0x2::balance::Balance<0x2::rtd::RTD>" {
+        let l = struct_!("0x2::balance::Balance<0x2::sui::SUI>" {
             "value": L::U64,
         });
 

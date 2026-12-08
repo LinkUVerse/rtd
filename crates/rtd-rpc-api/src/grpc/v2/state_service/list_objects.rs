@@ -743,7 +743,7 @@ mod tests {
         let bob = test_address(2);
         let parent = test_object_id(20);
 
-        let rtd_coin = struct_tag("0x2::rtd::RTD");
+        let rtd_coin = struct_tag("0x2::sui::SUI");
         let coin_small = make_coin_object(
             test_object_id(1),
             1,
@@ -949,7 +949,7 @@ mod tests {
             key: StateCursorKey::OwnedObjects {
                 owner: OwnedObjectOwner::Address(alice),
                 key: OwnedObjectKey {
-                    object_type: struct_tag("0x2::coin::Coin<0x2::rtd::RTD>"),
+                    object_type: struct_tag("0x2::coin::Coin<0x2::sui::SUI>"),
                     balance: Some(500),
                     object_id: test_object_id(2),
                 },
@@ -987,7 +987,7 @@ mod tests {
 
         let (store, service) = TestStateStore::open(5);
         let alice = test_address(1);
-        let rtd_coin = struct_tag("0x2::rtd::RTD");
+        let rtd_coin = struct_tag("0x2::sui::SUI");
 
         // 130 coins across 3 chunks, with equal-balance coins straddling the 64-item boundary
         // (id 64 and id 65 both have balance 500) so resume must preserve both balance and id.

@@ -282,18 +282,18 @@ pub struct MoveObjectType(MoveObjectType_);
 pub enum MoveObjectType_ {
     /// A type that is not `0x2::coin::Coin<T>`
     Other(StructTag),
-    /// A RTD coin (i.e., `0x2::coin::Coin<0x2::rtd::RTD>`)
+    /// A RTD coin (i.e., `0x2::coin::Coin<0x2::sui::SUI>`)
     GasCoin,
     /// A record of a staked RTD coin (i.e., `0x3::staking_pool::StakedRtd`)
     StakedRtd,
-    /// A non-RTD coin type (i.e., `0x2::coin::Coin<T> where T != 0x2::rtd::RTD`)
+    /// A non-RTD coin type (i.e., `0x2::coin::Coin<T> where T != 0x2::sui::SUI`)
     Coin(TypeTag),
     /// A RTD balance accumulator field
-    /// (i.e., `0x2::dynamic_field::Field<0x2::accumulator::Key<0x2::balance::Balance<0x2::rtd::RTD>>, 0x2::accumulator::U128>`)
+    /// (i.e., `0x2::dynamic_field::Field<0x2::accumulator::Key<0x2::balance::Balance<0x2::sui::SUI>>, 0x2::accumulator::U128>`)
     RtdBalanceAccumulatorField,
     /// A non-RTD balance accumulator field
     /// (i.e., `0x2::dynamic_field::Field<0x2::accumulator::Key<0x2::balance::Balance<T>>, 0x2::accumulator::U128>`
-    /// where T != 0x2::rtd::RTD)
+    /// where T != 0x2::sui::SUI)
     BalanceAccumulatorField(TypeTag),
     // NOTE: if adding a new type here, and there are existing on-chain objects of that
     // type with Other(_), that is ok, but you must hand-roll PartialEq/Eq/Ord/maybe Hash
@@ -447,7 +447,7 @@ impl MoveObjectType {
         }
     }
 
-    /// Return true if `self` is 0x2::coin::Coin<0x2::rtd::RTD>
+    /// Return true if `self` is 0x2::coin::Coin<0x2::sui::SUI>
     pub fn is_gas_coin(&self) -> bool {
         match &self.0 {
             MoveObjectType_::GasCoin => true,

@@ -45,7 +45,7 @@ impl TryConstructTransaction for PayRtd {
         let balance_info = {
             let request = GetBalanceRequest::default()
                 .with_owner(sender.to_string())
-                .with_coin_type("0x2::rtd::RTD".to_string());
+                .with_coin_type("0x2::sui::SUI".to_string());
             client
                 .state_client()
                 .get_balance(request)

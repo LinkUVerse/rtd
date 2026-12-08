@@ -3118,5 +3118,35 @@
         "id": "0x000000000000000000000000000000000000000000000000000000000000000b"
       }
     ]
+  },
+  "147": {
+    "git_revision": "c90d44ebe5d682bf10c6fef4f9d4076a53a511a8-dirty",
+    "packages": [
+      {
+        "name": "MoveStdlib",
+        "path": "crates/rtd-framework/packages/move-stdlib",
+        "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+      },
+      {
+        "name": "Rtd",
+        "path": "crates/rtd-framework/packages/rtd-framework",
+        "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+      },
+      {
+        "name": "RtdSystem",
+        "path": "crates/rtd-framework/packages/rtd-system",
+        "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+      },
+      {
+        "name": "DeepBook",
+        "path": "crates/rtd-framework/packages/deepbook",
+        "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+      },
+      {
+        "name": "Bridge",
+        "path": "crates/rtd-framework/packages/bridge",
+        "id": "0x000000000000000000000000000000000000000000000000000000000000000b"
+      }
+    ]
   }
 }

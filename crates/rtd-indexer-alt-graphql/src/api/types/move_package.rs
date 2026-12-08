@@ -200,7 +200,7 @@ impl MovePackage {
             .ok()?
     }
 
-    /// Fetch the balance for `coinType` (e.g. `0x2::rtd::RTD`) owned by this address.
+    /// Fetch the balance for `coinType` (e.g. `0x2::sui::SUI`) owned by this address.
     ///
     /// The result includes the total balance, the balance held in coin objects, and the balance held in the address's balance accumulator. If this address has no balance of that type, all three values are zero.
     pub(crate) async fn balance(
@@ -351,7 +351,7 @@ impl MovePackage {
         .transpose()
     }
 
-    /// Fetch balances keyed by coin types (e.g. `0x2::rtd::RTD`) owned by this address.
+    /// Fetch balances keyed by coin types (e.g. `0x2::sui::SUI`) owned by this address.
     ///
     /// Each result includes the total balance, the balance held in coin objects, and the balance held in the address's balance accumulator. Returns `null` when no checkpoint is set in scope (e.g. execution scope). If this address has no balance of a given type, all three values are zero for that type.
     pub(crate) async fn multi_get_balances(

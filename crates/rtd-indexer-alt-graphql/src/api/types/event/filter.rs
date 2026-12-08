@@ -43,7 +43,7 @@ pub(crate) struct EventFilter {
     ///
     /// Events can be filtered by their type's package, package::module, or their fully qualified type name.
     ///
-    /// Generic types can be queried by either the generic type name, e.g. `0x2::coin::Coin`, or by the full type name, such as `0x2::coin::Coin<0x2::rtd::RTD>`.
+    /// Generic types can be queried by either the generic type name, e.g. `0x2::coin::Coin`, or by the full type name, such as `0x2::coin::Coin<0x2::sui::SUI>`.
     pub type_: Option<TypeFilter>,
 }
 
@@ -260,7 +260,7 @@ mod tests {
 
     #[test]
     fn type_maps_to_event_type_include_at_each_specificity() {
-        for input in ["0x42", "0x42::m", "0x42::m::T", "0x42::m::T<0x2::rtd::RTD>"] {
+        for input in ["0x42", "0x42::m", "0x42::m::T", "0x42::m::T<0x2::sui::SUI>"] {
             let type_ = TypeFilter::from_str(input).expect("valid type filter");
             let expected = type_.to_string();
             let filter = EventFilter {

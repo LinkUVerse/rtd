@@ -1218,7 +1218,7 @@ async fn test_balance_from_obj_paid_eq_gas() {
     let mut balance_change = BalanceChange::default();
     balance_change.address = Some(RECIPIENT.to_string());
     balance_change.coin_type = Some(
-        "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD".to_string(),
+        "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI".to_string(),
     );
     balance_change.amount = Some(AMOUNT.to_string());
     executed_transaction.balance_changes = vec![balance_change];
@@ -1661,7 +1661,7 @@ async fn create_party_objects(
         recipient,
         keystore,
         coins_to_convert,
-        "0x2::coin::Coin<0x2::rtd::RTD>",
+        "0x2::coin::Coin<0x2::sui::SUI>",
     )
     .await
 }
@@ -1682,7 +1682,7 @@ async fn create_party_objects_with_type(
         .map(|coin_ref| rtd_sdk_types::Address::from(coin_ref.0.into_bytes()))
         .collect();
 
-    let rtd_type = rtd_sdk_types::TypeTag::from_str("0x2::rtd::RTD")?;
+    let rtd_type = rtd_sdk_types::TypeTag::from_str("0x2::sui::SUI")?;
     let gas_coins = client
         .select_coins(
             &rtd_sdk_types::Address::from(sender),

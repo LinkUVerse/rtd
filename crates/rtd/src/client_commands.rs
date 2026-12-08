@@ -153,7 +153,7 @@ pub enum RtdClientCommands {
         /// Address (or its alias)
         #[arg(value_parser)]
         address: Option<KeyIdentity>,
-        /// Show balance for the specified coin (e.g., 0x2::rtd::RTD).
+        /// Show balance for the specified coin (e.g., 0x2::sui::SUI).
         /// All coins will be shown if none is passed.
         #[clap(long, required = false)]
         coin_type: Option<String>,
@@ -420,7 +420,7 @@ pub enum RtdClientCommands {
         #[clap(long, conflicts_with_all = ["amount", "from_address_balance"])]
         all_coins: bool,
 
-        /// The coin type to send (e.g., "0x2::rtd::RTD"). Defaults to RTD.
+        /// The coin type to send (e.g., "0x2::sui::SUI"). Defaults to RTD.
         #[clap(long, value_parser = parse_rtd_type_tag)]
         coin_type: Option<TypeTag>,
 
@@ -1578,7 +1578,7 @@ impl RtdClientCommands {
 
                 // RTD the address holds directly. No gas object accounts for it, so it is
                 // invisible in the coin list even though it is spendable. The balance API is
-                // keyed by the coin type (`0x2::rtd::RTD`), not the object type `Coin<RTD>`.
+                // keyed by the coin type (`0x2::sui::SUI`), not the object type `Coin<RTD>`.
                 let address_balance = context
                     .grpc_client()?
                     .get_balance(address, &GAS::type_())
@@ -3253,7 +3253,7 @@ fn coin_object_type_filter(coin_type: Option<&StructTag>) -> StructTag {
 
 /// Keep RTD first while preserving the balance API's order for other coin types.
 fn order_balance_outputs_rtd_first(balances: &mut Vec<BalanceOutput>) {
-    // The balance API reports the coin type (`0x2::rtd::RTD`), not the object type `Coin<RTD>`.
+    // The balance API reports the coin type (`0x2::sui::SUI`), not the object type `Coin<RTD>`.
     let rtd_type_tag = GAS::type_().to_canonical_string(/* with_prefix */ true);
     if let Some(index) = balances
         .iter()
@@ -4658,7 +4658,7 @@ mod tests {
     fn balance_api_is_keyed_by_coin_type_not_object_type() {
         assert_eq!(
             GAS::type_().to_canonical_string(true),
-            "0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD"
+            "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
         );
         assert_ne!(
             GAS::type_().to_canonical_string(true),

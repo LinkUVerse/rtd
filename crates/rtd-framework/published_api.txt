@@ -16,183 +16,6 @@ create
 allocate_tokens
 	fun
 	0x3::genesis
-StakeSubsidy
-	public struct
-	0x3::stake_subsidy
-create
-	public(package) fun
-	0x3::stake_subsidy
-advance_epoch
-	public(package) fun
-	0x3::stake_subsidy
-current_epoch_subsidy_amount
-	public fun
-	0x3::stake_subsidy
-get_distribution_counter
-	public(package) fun
-	0x3::stake_subsidy
-StakingPool
-	public struct
-	0x3::staking_pool
-PoolTokenExchangeRate
-	public struct
-	0x3::staking_pool
-StakedRtd
-	public struct
-	0x3::staking_pool
-FungibleStakedRtd
-	public struct
-	0x3::staking_pool
-FungibleStakedRtdData
-	public struct
-	0x3::staking_pool
-FungibleStakedRtdDataKey
-	public struct
-	0x3::staking_pool
-UnderflowRtdBalance
-	public struct
-	0x3::staking_pool
-new
-	public(package) fun
-	0x3::staking_pool
-request_add_stake
-	public(package) fun
-	0x3::staking_pool
-request_withdraw_stake
-	public(package) fun
-	0x3::staking_pool
-redeem_fungible_staked_rtd
-	public(package) fun
-	0x3::staking_pool
-calculate_fungible_staked_rtd_withdraw_amount
-	fun
-	0x3::staking_pool
-convert_to_fungible_staked_rtd
-	public(package) fun
-	0x3::staking_pool
-withdraw_from_principal
-	public(package) fun
-	0x3::staking_pool
-unwrap_staked_rtd
-	fun
-	0x3::staking_pool
-deposit_rewards
-	public(package) fun
-	0x3::staking_pool
-process_pending_stakes_and_withdraws
-	public(package) fun
-	0x3::staking_pool
-process_pending_stake_withdraw
-	fun
-	0x3::staking_pool
-process_pending_stake
-	public(package) fun
-	0x3::staking_pool
-withdraw_rewards
-	fun
-	0x3::staking_pool
-activate_staking_pool
-	public(package) fun
-	0x3::staking_pool
-deactivate_staking_pool
-	public(package) fun
-	0x3::staking_pool
-rtd_balance
-	public fun
-	0x3::staking_pool
-pool_id
-	public fun
-	0x3::staking_pool
-fungible_staked_rtd_pool_id
-	public fun
-	0x3::staking_pool
-staked_rtd_amount
-	public fun
-	0x3::staking_pool
-stake_activation_epoch
-	public fun
-	0x3::staking_pool
-is_preactive
-	public fun
-	0x3::staking_pool
-activation_epoch
-	public(package) fun
-	0x3::staking_pool
-is_inactive
-	public fun
-	0x3::staking_pool
-fungible_staked_rtd_value
-	public fun
-	0x3::staking_pool
-split_fungible_staked_rtd
-	public fun
-	0x3::staking_pool
-join_fungible_staked_rtd
-	public fun
-	0x3::staking_pool
-split
-	public fun
-	0x3::staking_pool
-split_staked_rtd
-	public entry fun
-	0x3::staking_pool
-join_staked_rtd
-	public entry fun
-	0x3::staking_pool
-is_equal_staking_metadata
-	public fun
-	0x3::staking_pool
-pool_token_exchange_rate_at_epoch
-	public fun
-	0x3::staking_pool
-pending_stake_amount
-	public fun
-	0x3::staking_pool
-pending_stake_withdraw_amount
-	public fun
-	0x3::staking_pool
-exchange_rates
-	public(package) fun
-	0x3::staking_pool
-rtd_amount
-	public fun
-	0x3::staking_pool
-pool_token_amount
-	public fun
-	0x3::staking_pool
-is_preactive_at_epoch
-	fun
-	0x3::staking_pool
-get_rtd_amount
-	fun
-	0x3::staking_pool
-get_token_amount
-	fun
-	0x3::staking_pool
-initial_exchange_rate
-	fun
-	0x3::staking_pool
-check_balance_invariants
-	fun
-	0x3::staking_pool
-calculate_rewards
-	public(package) fun
-	0x3::staking_pool
-StorageFund
-	public struct
-	0x3::storage_fund
-new
-	public(package) fun
-	0x3::storage_fund
-advance_epoch
-	public(package) fun
-	0x3::storage_fund
-total_object_storage_rebates
-	public fun
-	0x3::storage_fund
-total_balance
-	public fun
-	0x3::storage_fund
 RtdSystemState
 	public struct
 	0x3::rtd_system
@@ -577,6 +400,183 @@ extra_fields
 extra_fields_mut
 	public(package) fun
 	0x3::rtd_system_state_inner
+StakeSubsidy
+	public struct
+	0x3::stake_subsidy
+create
+	public(package) fun
+	0x3::stake_subsidy
+advance_epoch
+	public(package) fun
+	0x3::stake_subsidy
+current_epoch_subsidy_amount
+	public fun
+	0x3::stake_subsidy
+get_distribution_counter
+	public(package) fun
+	0x3::stake_subsidy
+StakingPool
+	public struct
+	0x3::staking_pool
+PoolTokenExchangeRate
+	public struct
+	0x3::staking_pool
+StakedRtd
+	public struct
+	0x3::staking_pool
+FungibleStakedRtd
+	public struct
+	0x3::staking_pool
+FungibleStakedRtdData
+	public struct
+	0x3::staking_pool
+FungibleStakedRtdDataKey
+	public struct
+	0x3::staking_pool
+UnderflowRtdBalance
+	public struct
+	0x3::staking_pool
+new
+	public(package) fun
+	0x3::staking_pool
+request_add_stake
+	public(package) fun
+	0x3::staking_pool
+request_withdraw_stake
+	public(package) fun
+	0x3::staking_pool
+redeem_fungible_staked_rtd
+	public(package) fun
+	0x3::staking_pool
+calculate_fungible_staked_rtd_withdraw_amount
+	fun
+	0x3::staking_pool
+convert_to_fungible_staked_rtd
+	public(package) fun
+	0x3::staking_pool
+withdraw_from_principal
+	public(package) fun
+	0x3::staking_pool
+unwrap_staked_rtd
+	fun
+	0x3::staking_pool
+deposit_rewards
+	public(package) fun
+	0x3::staking_pool
+process_pending_stakes_and_withdraws
+	public(package) fun
+	0x3::staking_pool
+process_pending_stake_withdraw
+	fun
+	0x3::staking_pool
+process_pending_stake
+	public(package) fun
+	0x3::staking_pool
+withdraw_rewards
+	fun
+	0x3::staking_pool
+activate_staking_pool
+	public(package) fun
+	0x3::staking_pool
+deactivate_staking_pool
+	public(package) fun
+	0x3::staking_pool
+rtd_balance
+	public fun
+	0x3::staking_pool
+pool_id
+	public fun
+	0x3::staking_pool
+fungible_staked_rtd_pool_id
+	public fun
+	0x3::staking_pool
+staked_rtd_amount
+	public fun
+	0x3::staking_pool
+stake_activation_epoch
+	public fun
+	0x3::staking_pool
+is_preactive
+	public fun
+	0x3::staking_pool
+activation_epoch
+	public(package) fun
+	0x3::staking_pool
+is_inactive
+	public fun
+	0x3::staking_pool
+fungible_staked_rtd_value
+	public fun
+	0x3::staking_pool
+split_fungible_staked_rtd
+	public fun
+	0x3::staking_pool
+join_fungible_staked_rtd
+	public fun
+	0x3::staking_pool
+split
+	public fun
+	0x3::staking_pool
+split_staked_rtd
+	public entry fun
+	0x3::staking_pool
+join_staked_rtd
+	public entry fun
+	0x3::staking_pool
+is_equal_staking_metadata
+	public fun
+	0x3::staking_pool
+pool_token_exchange_rate_at_epoch
+	public fun
+	0x3::staking_pool
+pending_stake_amount
+	public fun
+	0x3::staking_pool
+pending_stake_withdraw_amount
+	public fun
+	0x3::staking_pool
+exchange_rates
+	public(package) fun
+	0x3::staking_pool
+rtd_amount
+	public fun
+	0x3::staking_pool
+pool_token_amount
+	public fun
+	0x3::staking_pool
+is_preactive_at_epoch
+	fun
+	0x3::staking_pool
+get_rtd_amount
+	fun
+	0x3::staking_pool
+get_token_amount
+	fun
+	0x3::staking_pool
+initial_exchange_rate
+	fun
+	0x3::staking_pool
+check_balance_invariants
+	fun
+	0x3::staking_pool
+calculate_rewards
+	public(package) fun
+	0x3::staking_pool
+StorageFund
+	public struct
+	0x3::storage_fund
+new
+	public(package) fun
+	0x3::storage_fund
+advance_epoch
+	public(package) fun
+	0x3::storage_fund
+total_object_storage_rebates
+	public fun
+	0x3::storage_fund
+total_balance
+	public fun
+	0x3::storage_fund
 ValidatorMetadata
 	public struct
 	0x3::validator
@@ -3751,6 +3751,15 @@ g_div
 g_neg
 	public fun
 	0x2::ristretto255
+RTD
+	public struct
+	0x2::rtd
+new
+	fun
+	0x2::rtd
+transfer
+	public entry fun
+	0x2::rtd
 Permit
 	public struct
 	0x2::scratch
@@ -3814,15 +3823,6 @@ exists_impl
 exists_with_type_impl
 	fun
 	0x2::scratch
-RTD
-	public struct
-	0x2::rtd
-new
-	fun
-	0x2::rtd
-transfer
-	public entry fun
-	0x2::rtd
 Table
 	public struct
 	0x2::table

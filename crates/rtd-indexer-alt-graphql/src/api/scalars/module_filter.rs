@@ -101,7 +101,7 @@ mod tests {
             "address",
             "bool",
             "0x2::coin::Coin",
-            "0x2::coin::Coin<0x2::rtd::RTD>",
+            "0x2::coin::Coin<0x2::sui::SUI>",
             "vector<u256>",
             "vector<0x3::staking_pool::StakedRtd>",
             "not_a_real_address",

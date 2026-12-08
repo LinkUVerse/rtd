@@ -729,7 +729,7 @@ fn add_party_transfer_of_coin(
         "0x2".parse().unwrap(),
         Identifier::new("transfer").unwrap(),
         Identifier::new("public_party_transfer").unwrap(),
-        vec!["0x2::coin::Coin<0x2::rtd::RTD>".parse().unwrap()],
+        vec!["0x2::coin::Coin<0x2::sui::SUI>".parse().unwrap()],
         vec![coin_arg, party_owner],
     );
 }

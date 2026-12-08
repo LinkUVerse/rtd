@@ -26,7 +26,7 @@ const FUND: u64 = 5_000_000;
 const SPEND: u64 = 1_000_000;
 
 fn balance_rtd_type() -> rtd_types::TypeTag {
-    "0x2::balance::Balance<0x2::rtd::RTD>".parse().unwrap()
+    "0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap()
 }
 
 fn rate_limit_type() -> rtd_types::TypeTag {
@@ -137,14 +137,14 @@ fn build_spend_tx(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("allowance").unwrap(),
         Identifier::new("balance_spend").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![allowance_arg, withdraw_arg, clock_arg],
     );
     let coin = builder.programmable_move_call(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("from_balance").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![spent_balance],
     );
     builder.transfer_arg(spender, coin);
@@ -253,14 +253,14 @@ async fn test_allowance_issue_and_spend() {
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("allowance").unwrap(),
         Identifier::new("balance_spend").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![allowance_arg, withdraw_arg, clock_arg],
     );
     let coin = builder.programmable_move_call(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("from_balance").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![spent_balance],
     );
     builder.transfer_arg(spender, coin);
@@ -413,14 +413,14 @@ async fn test_allowance_revoked_mid_flight() {
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("allowance").unwrap(),
         Identifier::new("balance_spend").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![allowance_arg, withdraw_arg, clock_arg],
     );
     let coin = builder.programmable_move_call(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("from_balance").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![spent_balance],
     );
     builder.transfer_arg(spender, coin);
@@ -497,7 +497,7 @@ async fn test_allowance_funder_drained_mid_flight() {
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("redeem_funds").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![withdraw_arg],
     );
     builder.transfer_arg(funder, coin);
@@ -747,14 +747,14 @@ async fn test_allowance_spender_rotated_mid_flight() {
         pkg,
         Identifier::new("allowance_app").unwrap(),
         Identifier::new("spend").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![allowance_arg, withdraw_arg, clock_arg],
     );
     let coin = builder.programmable_move_call(
         RTD_FRAMEWORK_PACKAGE_ID,
         Identifier::new("coin").unwrap(),
         Identifier::new("from_balance").unwrap(),
-        vec!["0x2::rtd::RTD".parse().unwrap()],
+        vec!["0x2::sui::SUI".parse().unwrap()],
         vec![spent_balance],
     );
     builder.transfer_arg(spender, coin);

@@ -286,7 +286,7 @@ async fn test_filter_by_type() {
         .build()
         .await;
 
-    let rtd = "0x2::coin::Coin<0x2::rtd::RTD>"
+    let rtd = "0x2::coin::Coin<0x2::sui::SUI>"
         .parse::<TypeTag>()
         .unwrap()
         .to_string();
@@ -561,7 +561,7 @@ async fn test_filter_by_type() {
             .list_owned_objects({
                 let mut message = ListOwnedObjectsRequest::default();
                 message.owner = Some(address.to_string());
-                message.filter = Some(excluding_types(&["0x2::coin::Coin<0x2::rtd::RTD>"]));
+                message.filter = Some(excluding_types(&["0x2::coin::Coin<0x2::sui::SUI>"]));
                 message.page_size = Some(1);
                 message.page_token = page_token.take();
                 message.read_mask = Some(FieldMask::from_str("object_type"));

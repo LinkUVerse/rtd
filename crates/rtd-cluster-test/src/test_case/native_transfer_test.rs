@@ -104,11 +104,11 @@ impl NativeTransferTest {
         }
         BalanceChangeChecker::new()
             .address(recipient)
-            .coin_type("0x2::rtd::RTD")
+            .coin_type("0x2::sui::SUI")
             .check(&balance_changes.remove(0));
         BalanceChangeChecker::new()
             .address(signer)
-            .coin_type("0x2::rtd::RTD")
+            .coin_type("0x2::sui::SUI")
             .check(&balance_changes.remove(0));
 
         // The executed transaction is already checkpointed; read the transferred

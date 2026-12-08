@@ -24,7 +24,7 @@ pub(crate) struct TypeInput(pub TypeTag);
 /// - A package address: `0x2`,
 /// - A module: `0x2::coin`,
 /// - A fully-qualified name: `0x2::coin::Coin`,
-/// - A type instantiation: `0x2::coin::Coin<0x2::rtd::RTD>`.
+/// - A type instantiation: `0x2::coin::Coin<0x2::sui::SUI>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TypeFilter {
     /// Filter by package address
@@ -191,7 +191,7 @@ mod tests {
             "address",
             "bool",
             "0x2::coin::Coin",
-            "0x2::coin::Coin<0x2::rtd::RTD>",
+            "0x2::coin::Coin<0x2::sui::SUI>",
             "vector<u256>",
             "vector<0x3::staking_pool::StakedRtd>",
         ]
@@ -204,7 +204,7 @@ mod tests {
         address
         bool
         0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin
-        0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::rtd::RTD>
+        0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>
         vector<u256>
         vector<0x0000000000000000000000000000000000000000000000000000000000000003::staking_pool::StakedRtd>
         "###);
@@ -240,7 +240,7 @@ mod tests {
         assert!(matches!(filter, TypeFilter::Type(ref t) if t.type_params.is_empty()));
 
         // Test type filter with params
-        let filter = TypeFilter::from_str("0x2::coin::Coin<0x2::rtd::RTD>").unwrap();
+        let filter = TypeFilter::from_str("0x2::coin::Coin<0x2::sui::SUI>").unwrap();
         assert!(matches!(filter, TypeFilter::Type(ref t) if !t.type_params.is_empty()));
     }
 
@@ -256,7 +256,7 @@ mod tests {
         let pkg = TypeFilter::from_str("0x2").unwrap();
         let module = TypeFilter::from_str("0x2::coin").unwrap();
         let type_no_params = TypeFilter::from_str("0x2::coin::Coin").unwrap();
-        let type_with_params = TypeFilter::from_str("0x2::coin::Coin<0x2::rtd::RTD>").unwrap();
+        let type_with_params = TypeFilter::from_str("0x2::coin::Coin<0x2::sui::SUI>").unwrap();
 
         // Package intersect with module in same package
         assert!(matches!(

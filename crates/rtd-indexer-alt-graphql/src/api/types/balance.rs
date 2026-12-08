@@ -69,7 +69,7 @@ pub(crate) type Cursor = cursor::BcsCursor<(u64, Vec<u8>)>;
 /// Balances can be held in coin objects, in the address's balance accumulator, or both.
 #[Object]
 impl Balance {
-    /// Coin type for the balance, such as `0x2::rtd::RTD`.
+    /// Coin type for the balance, such as `0x2::sui::SUI`.
     async fn coin_type(&self) -> Option<&MoveType> {
         self.coin_type.as_ref()
     }
