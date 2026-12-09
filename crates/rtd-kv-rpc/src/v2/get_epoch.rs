@@ -215,7 +215,7 @@ pub async fn get_epoch(
         });
     }
     if read_mask.contains(Epoch::SYSTEM_STATE_FIELD.name) {
-        message.system_state = system_state.map(|system_state| Box::new(system_state.into()));
+        message.system_state = system_state.map(Into::into);
     }
     Ok(GetEpochResponse::new(message))
 }
