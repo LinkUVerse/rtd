@@ -12903,7 +12903,7 @@ dependencies = [
 [[package]]
 name = "rtd-crypto"
 version = "0.5.0"
-source = "git+https://github.com/LinkUVerse/rtd-rust-sdk.git?rev=9d696716c72c#9d696716c72c544b650c13c2bae8bc3e60060b54"
+source = "git+https://github.com/LinkUVerse/rtd-rust-sdk.git?rev=7d9f0d4ec84a14371da0792dc2a2b0de6c9105ea#7d9f0d4ec84a14371da0792dc2a2b0de6c9105ea"
 dependencies = [
  "ark-bn254",
  "ark-ff 0.4.2",
@@ -14745,7 +14745,7 @@ dependencies = [
 [[package]]
 name = "rtd-rpc"
 version = "0.5.0"
-source = "git+https://github.com/LinkUVerse/rtd-rust-sdk.git?rev=9d696716c72c#9d696716c72c544b650c13c2bae8bc3e60060b54"
+source = "git+https://github.com/LinkUVerse/rtd-rust-sdk.git?rev=7d9f0d4ec84a14371da0792dc2a2b0de6c9105ea#7d9f0d4ec84a14371da0792dc2a2b0de6c9105ea"
 dependencies = [
  "base64 0.22.1",
  "bcs",
@@ -14933,7 +14933,7 @@ dependencies = [
 [[package]]
 name = "rtd-sdk-types"
 version = "0.5.0"
-source = "git+https://github.com/LinkUVerse/rtd-rust-sdk.git?rev=9d696716c72c#9d696716c72c544b650c13c2bae8bc3e60060b54"
+source = "git+https://github.com/LinkUVerse/rtd-rust-sdk.git?rev=7d9f0d4ec84a14371da0792dc2a2b0de6c9105ea#7d9f0d4ec84a14371da0792dc2a2b0de6c9105ea"
 dependencies = [
  "base64ct",
  "bcs",
