@@ -33,6 +33,9 @@ static VERSION: &str = const_str::concat!(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Several TLS consumers in this binary enable different rustls providers;
+    // pick one explicitly instead of letting rustls panic on ambiguity.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let args = Args::parse();
 
     // Enable tracing, configured by environment variables.

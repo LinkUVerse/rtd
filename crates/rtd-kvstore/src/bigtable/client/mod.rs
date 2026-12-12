@@ -43,6 +43,7 @@ use rtd_types::storage::ObjectKey;
 use rtd_types::storage::PackagePublishKey;
 use tonic::Code;
 use tonic::transport::Certificate;
+use tonic::transport::Identity;
 use tonic::transport::Channel;
 use tonic::transport::ClientTlsConfig;
 
@@ -215,9 +216,56 @@ pub struct BigTableClient {
     flow_controller: Option<Arc<BatchWriteFlowController>>,
     app_profile_id: Option<String>,
     read_rows_retry: ReadRowsRetryConfig,
+    /// Last successfully decoded watermark rows, timestamped per pipeline.
+    /// A burst of readers (ledger service info, admission, GraphQL) would
+    /// otherwise each issue the same 13-row `multi_get`; under gateway
+    /// saturation those reads time out and every stream fails.
+    watermark_cache: Arc<Mutex<HashMap<String, (WatermarkV1, Instant)>>>,
 }
 
 impl BigTableClient {
+    /// Self-hosted archive: Bigtable wire protocol over mTLS to the HBase gateway.
+    pub async fn new_gateway(
+        gateway_url: &str,
+        instance_id: String,
+        ca_path: &std::path::Path,
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+        client_name: &str,
+    ) -> Result<Self> {
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(std::fs::read(ca_path)?))
+            .identity(Identity::from_pem(
+                std::fs::read(cert_path)?,
+                std::fs::read(key_path)?,
+            ))
+            .domain_name("localhost");
+        let endpoint = Channel::from_shared(gateway_url.to_string())?
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .keep_alive_while_idle(true)
+            .tls_config(tls)?;
+        let pool =
+            ChannelPool::new_connected(endpoint, PoolConfig::singleton(), None, None).await?;
+        let auth_channel = AuthChannel::new(
+            pool,
+            String::new(),
+            None,
+            bigtable_features_header(false),
+        );
+        Ok(Self {
+            table_prefix: format!("projects/rtd/instances/{}/tables/", instance_id),
+            client: BigtableInternalClient::new(auth_channel),
+            batch_write_flow_control: Arc::new(Mutex::new(BatchWriteFlowControl::Disabled)),
+            client_name: client_name.to_string(),
+            metrics: None,
+            flow_controller: None,
+            app_profile_id: None,
+            read_rows_retry: ReadRowsRetryConfig::default(),
+            watermark_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
     pub async fn new_local(host: String, instance_id: String) -> Result<Self> {
         Self::new_for_host(host, instance_id, "local", false).await
     }
@@ -266,6 +314,7 @@ impl BigTableClient {
             flow_controller,
             app_profile_id: None,
             read_rows_retry: ReadRowsRetryConfig::default(),
+            watermark_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -364,6 +413,7 @@ impl BigTableClient {
             flow_controller,
             app_profile_id,
             read_rows_retry: ReadRowsRetryConfig::default(),
+            watermark_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -772,6 +822,37 @@ impl BigTableClient {
         Ok(None)
     }
 
+    /// Fall back to the last decoded rows when the gateway read fails, as long
+    /// as every requested pipeline has a copy no older than `max_age`. A
+    /// bounded stale answer keeps List streams working through gateway stalls;
+    /// beyond the bound the caller must see the real error.
+    fn stale_watermarks(
+        &self,
+        pipelines: &[&str],
+        max_age: Duration,
+        error: &anyhow::Error,
+    ) -> Result<HashMap<String, WatermarkV1>> {
+        let cache = self.watermark_cache.lock().unwrap();
+        let stale: Option<HashMap<String, WatermarkV1>> = pipelines
+            .iter()
+            .map(|name| {
+                cache
+                    .get(*name)
+                    .filter(|(_, at)| at.elapsed() <= max_age)
+                    .map(|(wm, _)| ((*name).to_string(), wm.clone()))
+            })
+            .collect();
+        match stale {
+            Some(watermarks) => {
+                eprintln!(
+                    "rtd-kvstore: serving stale pipeline watermarks after gateway error: {error}"
+                );
+                Ok(watermarks)
+            }
+            None => Err(anyhow::anyhow!("{error}")),
+        }
+    }
+
     /// Read the v1 watermark row of every pipeline in `pipelines` with one batched read,
     /// keyed by pipeline name. Pipelines whose row is missing or lacks the v1 schema are
     /// absent from the map. Hidden rows (`checkpoint_hi_inclusive == None` or below
@@ -784,13 +865,56 @@ impl BigTableClient {
             return Ok(HashMap::new());
         }
 
+        const WATERMARK_TTL: Duration = Duration::from_secs(2);
+        const WATERMARK_STALE_MAX: Duration = Duration::from_secs(60);
+
+        // Serve a fresh cached copy without touching the gateway.
+        {
+            let cache = self.watermark_cache.lock().unwrap();
+            if pipelines.iter().all(|name| {
+                cache
+                    .get(*name)
+                    .is_some_and(|(_, at)| at.elapsed() <= WATERMARK_TTL)
+            }) {
+                return Ok(pipelines
+                    .iter()
+                    .map(|name| {
+                        (
+                            (*name).to_string(),
+                            cache.get(*name).expect("checked above").0.clone(),
+                        )
+                    })
+                    .collect());
+            }
+        }
+
         let pipeline_by_key: HashMap<Vec<u8>, &str> = pipelines
             .iter()
             .map(|name| (tables::watermarks::encode_key(name), *name))
             .collect();
         let keys: Vec<Vec<u8>> = pipeline_by_key.keys().cloned().collect();
 
-        let rows = self.multi_get(tables::watermarks::NAME, keys, None).await?;
+        eprintln!(
+            "rtd-kvstore: reading {} pipeline watermarks from {}",
+            keys.len(),
+            tables::watermarks::NAME
+        );
+        let rows = match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.multi_get(tables::watermarks::NAME, keys, None),
+        )
+        .await
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => return self.stale_watermarks(pipelines, WATERMARK_STALE_MAX, &error),
+            Err(_) => {
+                return self.stale_watermarks(
+                    pipelines,
+                    WATERMARK_STALE_MAX,
+                    &anyhow::anyhow!("timed out after 10s"),
+                );
+            }
+        };
 
         let mut watermarks = HashMap::with_capacity(rows.len());
         for (key, row) in rows {
@@ -798,10 +922,26 @@ impl BigTableClient {
                 continue;
             };
             if let Some(watermark) = tables::watermarks::decode_v1(&row)? {
+                self.watermark_cache
+                    .lock()
+                    .unwrap()
+                    .insert(pipeline.to_string(), (watermark.clone(), Instant::now()));
                 watermarks.insert(pipeline.to_string(), watermark);
             }
         }
 
+        let missing: Vec<&str> = pipelines
+            .iter()
+            .copied()
+            .filter(|name| !watermarks.contains_key(*name))
+            .collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "rtd-kvstore: watermark_alt missing {} of {} pipelines: {missing:?}",
+                missing.len(),
+                pipelines.len()
+            );
+        }
         Ok(watermarks)
     }
 
@@ -2133,7 +2273,17 @@ impl KeyValueStoreReader for BigTableClient {
             bail!("at least one watermark pipeline must be provided");
         }
 
-        let watermarks = self.get_pipeline_watermarks(pipelines).await?;
+        let watermarks = match tokio::time::timeout(
+            Duration::from_secs(20),
+            self.get_pipeline_watermarks(pipelines),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => bail!(
+                "timed out after 15s reading pipeline watermarks; expected pipelines: {pipelines:?}"
+            ),
+        };
 
         // A pipeline whose row is missing or lacks the v1 schema is absent from `watermarks`. A
         // row is hidden if `checkpoint_hi_inclusive == None` or
@@ -2141,12 +2291,20 @@ impl KeyValueStoreReader for BigTableClient {
         // consumer of this method (RPC/graphql) treats the whole result as missing, resulting
         // in `Ok(None)`.
         if watermarks.len() != pipelines.len() {
+            let found: Vec<&str> = watermarks.keys().map(String::as_str).collect();
+            eprintln!(
+                "rtd-kvstore: pipeline watermarks incomplete; expected {pipelines:?}, found {found:?}"
+            );
             return Ok(None);
         }
 
         let mut min_wm: Option<(u64, WatermarkV1)> = None;
         for wm in watermarks.into_values() {
             let Some(cp) = wm.checkpoint_hi_inclusive.filter(|cp| *cp >= wm.reader_lo) else {
+                eprintln!(
+                    "rtd-kvstore: pipeline watermark hidden; hi={:?} reader_lo={}",
+                    wm.checkpoint_hi_inclusive, wm.reader_lo
+                );
                 return Ok(None);
             };
             if min_wm.as_ref().is_none_or(|(prev, _)| cp < *prev) {

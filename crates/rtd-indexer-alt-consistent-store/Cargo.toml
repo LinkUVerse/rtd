@@ -10,6 +10,7 @@ edition = "2024"
 workspace = true
 
 [dependencies]
+rustls.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum = { workspace = true, features = ["matched-path"] }

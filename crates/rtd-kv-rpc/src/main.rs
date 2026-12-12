@@ -215,6 +215,7 @@ async fn main() -> Result<()> {
     let registry = registry_service.default_registry();
     linku_metrics::init_metrics(&registry);
 
+    eprintln!("rtd-kv-rpc: initializing server state");
     let server = KvRpcServer::new(
         instance_id,
         config.bigtable_project.clone(),
@@ -234,19 +235,24 @@ async fn main() -> Result<()> {
     )
     .await?;
 
+    eprintln!("rtd-kv-rpc: server state ready, configuring listeners");
     let server_config = ServerConfig {
         tls_identity: config.tls_identity()?,
         metrics_registry: Some(registry),
         enable_reflection: true,
         plaintext_address: config.plaintext_address().map(str::parse).transpose()?,
+        grpc_web_address: config.grpc_web_address().map(str::parse).transpose()?,
     };
 
     let health = server.health();
+    let health_address = config.health_address().to_string();
     tokio::spawn(async move {
         let web_server = Router::new()
             .route("/health", get(health_check))
             .with_state(health);
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:8081")
+        let health_address = health_address.clone();
+        eprintln!("rtd-kv-rpc: binding /health on {health_address}");
+        let listener = tokio::net::TcpListener::bind(&health_address)
             .await
             .expect("can't bind to the healthcheck port");
         axum::serve(listener, web_server.into_make_service())
@@ -255,6 +261,7 @@ async fn main() -> Result<()> {
     });
 
     let addr = config.address().parse()?;
+    eprintln!("rtd-kv-rpc: binding LedgerService on {addr}");
     server
         .start_service(addr, server_config)
         .await?

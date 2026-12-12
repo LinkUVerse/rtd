@@ -672,6 +672,16 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plaintext_address: Option<String>,
 
+    /// Browser-facing gRPC-Web listener (HTTP/1.1 + CORS) so wallets can read
+    /// the ledger without negotiating HTTP/2 or mTLS directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_web_address: Option<String>,
+
+    /// `/health` listener address. Defaults to `0.0.0.0:8081` for backwards
+    /// compatibility with deployments that probe the old hard-coded port.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_address: Option<String>,
+
     /// BigTable channels opened at startup. Defaults to the larger of 40 and
     /// `bigtable-min-pool-size`, but at most `bigtable-max-pool-size`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -894,6 +904,14 @@ impl KvRpcConfig {
 
     pub fn plaintext_address(&self) -> Option<&str> {
         self.plaintext_address.as_deref()
+    }
+
+    pub fn grpc_web_address(&self) -> Option<&str> {
+        self.grpc_web_address.as_deref()
+    }
+
+    pub fn health_address(&self) -> &str {
+        self.health_address.as_deref().unwrap_or("0.0.0.0:8081")
     }
 
     pub fn metrics_host(&self) -> &str {

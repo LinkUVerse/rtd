@@ -30,6 +30,8 @@ rtd-types.workspace = true
 rtd-genesis-builder.workspace = true
 rtd-rpc-api.workspace = true
 
+libc = "0.2"
+serde_json.workspace = true
 [target.'cfg(msim)'.dependencies]
 rtd-simulator.workspace = true
 

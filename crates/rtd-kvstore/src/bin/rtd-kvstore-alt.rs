@@ -144,7 +144,23 @@ async fn main() -> Result<()> {
     let metrics_service =
         rtd_indexer_alt_metrics::MetricsService::new(args.metrics_args, registry.clone());
 
-    let client = BigTableClient::new_remote(
+    let client = if std::env::var("RTD_HBASE_GATEWAY_ENDPOINT").is_ok() {
+        // Self-hosted HBase gateway (Bigtable wire protocol, plaintext dev endpoint).
+        let url = std::env::var("RTD_HBASE_GATEWAY_ENDPOINT").unwrap_or_default();
+        let ca = std::env::var("RTD_HBASE_GATEWAY_CA_CERT")?;
+        let cert = std::env::var("RTD_HBASE_GATEWAY_CLIENT_CERT")?;
+        let key = std::env::var("RTD_HBASE_GATEWAY_CLIENT_KEY")?;
+        BigTableClient::new_gateway(
+            &url,
+            args.instance_id.clone(),
+            std::path::Path::new(&ca),
+            std::path::Path::new(&cert),
+            std::path::Path::new(&key),
+            "rtd-kvstore-alt",
+        )
+        .await?
+    } else {
+        BigTableClient::new_remote(
         args.instance_id,
         args.bigtable_project,
         false,
@@ -157,6 +173,7 @@ async fn main() -> Result<()> {
         config.batch_write_flow_control,
     )
     .await?
+    }
     .with_read_rows_retry(read_rows_retry);
 
     // The gRPC server reads the stored watermarks at startup with its own client handle.

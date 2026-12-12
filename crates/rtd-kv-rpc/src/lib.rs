@@ -335,6 +335,8 @@ pub struct ServerConfig {
     /// same `LedgerService` as the primary listener without TLS. See
     /// [`KvRpcConfig::plaintext_address`] for the rationale.
     pub plaintext_address: Option<SocketAddr>,
+    /// Address the browser-facing gRPC-Web listener binds to.
+    pub grpc_web_address: Option<SocketAddr>,
 }
 
 fn ledger_service_with_response_compression<T>(service: T) -> LedgerServiceServer<T>
@@ -455,7 +457,22 @@ impl KvRpcServer {
         alpha_features: AlphaFeatures,
     ) -> anyhow::Result<Self> {
         ledger_history.validate()?;
-        let mut client = BigTableClient::new_remote_with_credentials(
+        let mut client = if std::env::var("RTD_HBASE_GATEWAY_ENDPOINT").is_ok() {
+            let url = std::env::var("RTD_HBASE_GATEWAY_ENDPOINT").unwrap_or_default();
+            let ca = std::env::var("RTD_HBASE_GATEWAY_CA_CERT")?;
+            let cert = std::env::var("RTD_HBASE_GATEWAY_CLIENT_CERT")?;
+            let key = std::env::var("RTD_HBASE_GATEWAY_CLIENT_KEY")?;
+            BigTableClient::new_gateway(
+                &url,
+                instance_id.clone(),
+                std::path::Path::new(&ca),
+                std::path::Path::new(&cert),
+                std::path::Path::new(&key),
+                "rtd-kv-rpc",
+            )
+            .await?
+        } else {
+            BigTableClient::new_remote_with_credentials(
             instance_id,
             project_id,
             false,
@@ -469,6 +486,7 @@ impl KvRpcServer {
             false,
         )
         .await?
+        }
         .with_read_rows_retry(read_rows_retry);
         let genesis = client
             .get_checkpoints(&[0])
@@ -583,7 +601,10 @@ impl KvRpcServer {
                         }
                         Err(e) => error!("Failed to update service info cache: {:?}", e),
                     }
-                    sleep(Duration::from_millis(10)).await;
+                    // Each tick reads 13 watermark rows through the HBase
+                    // gateway; 10ms hammered it to ~120% CPU and starved
+                    // ListTransactions/GetServiceInfo with 15s timeouts.
+                    sleep(Duration::from_secs(2)).await;
                 }
             });
         }
@@ -650,7 +671,9 @@ impl KvRpcServer {
         // Cloned up-front (before `self` is consumed below) only when the
         // second listener is actually being started.
         let ledger_for_plaintext = config.plaintext_address.is_some().then(|| self.clone());
+        let ledger_for_web = config.grpc_web_address.is_some().then(|| self.clone());
 
+        eprintln!("rtd-kv-rpc: spawning TLS listener on {listen_address}");
         let mut service = spawn_listener(
             listen_address,
             builder,
@@ -668,17 +691,46 @@ impl KvRpcServer {
         if let Some(plaintext_address) = config.plaintext_address {
             let ledger =
                 ledger_for_plaintext.expect("cloned above whenever plaintext_address is set");
+            eprintln!("rtd-kv-rpc: spawning plaintext listener on {plaintext_address}");
             let plaintext_service = spawn_listener(
                 plaintext_address,
                 Server::builder(),
                 ledger,
                 rpc_metrics,
                 grpc_method_allowlist,
-                request_log_layer,
+                request_log_layer.clone(),
                 config.enable_reflection,
                 &file_descriptor_sets,
             )?;
             service = service.merge(plaintext_service);
+        }
+
+        // Browser-facing gRPC-Web listener: wallets fetch over HTTP/1.1 and
+        // cannot speak the HTTP/2-only tonic listener above.
+        if let Some(addr) = config.grpc_web_address {
+            let ledger = ledger_for_web.expect("cloned above whenever grpc_web_address is set");
+            let admission = AdmissionLayer::new(
+                ledger.cache.subscribe(),
+                ledger.monotonic_read_wait_timeout,
+            );
+            let router = rtd_rpc_api::grpc::Services::new()
+                .add_service(move_package_service_with_response_compression(ledger.clone()))
+                .add_service(ledger_service_with_response_compression(ledger))
+                .into_router(request_log_layer)
+                .layer(admission)
+                .layer(
+                    tower_http::cors::CorsLayer::new()
+                        .allow_origin(tower_http::cors::Any)
+                        .allow_headers(tower_http::cors::Any)
+                        .allow_methods(tower_http::cors::Any),
+                );
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            eprintln!("rtd-kv-rpc: serving gRPC-Web on {addr}");
+            let web_service = rtd_futures::service::Service::new().spawn(async move {
+                axum::serve(listener, router.into_make_service()).await?;
+                Ok(())
+            });
+            service = service.merge(web_service);
         }
 
         if let Some(indexer_streams) = indexer_streams {

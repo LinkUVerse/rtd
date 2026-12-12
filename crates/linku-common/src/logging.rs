@@ -26,7 +26,13 @@ pub use serde_json::json;
 #[inline(always)]
 pub fn crash_on_debug() -> bool {
     static CRASH_ON_DEBUG: Lazy<bool> = Lazy::new(|| {
-        in_test_configuration() || std::env::var("RTD_ENABLE_DEBUG_ASSERTIONS").is_ok()
+        // Dev chains run a debug build where `in_test_configuration()` is always
+        // true, so a transient execution/rebuild timeout would permanently
+        // panic an authority and break quorum. `RTD_SOFT_DEBUG_FATAL=1` keeps
+        // the violation as an error metric instead of crashing.
+        (in_test_configuration()
+            && std::env::var("RTD_SOFT_DEBUG_FATAL").is_err())
+            || std::env::var("RTD_ENABLE_DEBUG_ASSERTIONS").is_ok()
     });
 
     *CRASH_ON_DEBUG
